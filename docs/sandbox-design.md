@@ -186,8 +186,8 @@ graph LR
 export interface SandboxRunOptions {
   /** 要执行的 shell 命令 */
   command: string;
-  /** 沙箱内工作目录，默认 /workspace */
-  workdir?: string;
+  /** 宿主侧 workspace 绝对路径，后端将其挂载到沙箱内 /workspace */
+  hostWorkspace?: string;
   /** 只读挂载的宿主路径 */
   readOnlyMounts?: Array<{ host: string; guest: string }>;
   /** 环境变量白名单（已过滤敏感变量） */
@@ -334,14 +334,14 @@ bwrap \
 
 `executePython` 不直接传 `-c`，而是：
 
-1. 将代码写入 `workdir/script_<random>.py`；
+1. 将代码写入宿主 `hostWorkspace` 目录的 `script_<random>.py`；
 2. 沙箱内执行 `python3 /workspace/script_<random>.py`；
-3. 任务结束随 workdir 一并清理。
+3. 任务结束随宿主 `hostWorkspace` 一并清理。
 
 ### 6.4 关键实现约束
 
 - **必须使用 `execFile` 而非 `exec`**，避免 shell 二次解析造成注入。
-- **`workdir` 必须规范化**：`path.resolve` 后校验仍在 `SANDBOX_ROOT` 之下，防路径穿越。
+- **`hostWorkspace` 必须规范化**：`path.resolve` 后校验仍在 `SANDBOX_ROOT` 之下，防路径穿越。
 - **bwrap 缺失时 `isAvailable()` 返回 false**：通过 `which bwrap` 或 `bwrap --version` 探测。
 - **内核不支持 user namespace 时降级到 direct 并 WARN**。
 
@@ -444,7 +444,7 @@ constructor(config: AgentConfig) {
 async executeBash(command: string): Promise<string> {
   const result = await this.sandbox.run({
     command,
-    workdir: this.scope.workspace,   // 由 beginScope(conversationId) 建立
+    hostWorkspace: this.scope.workspace,   // 由 beginScope(conversationId) 建立
     network: false,
     timeoutMs: 30_000,
     maxOutputBytes: 10 * 1024 * 1024,
@@ -632,59 +632,157 @@ graph TB
 在 5.1 的基础上补全枚举与默认值，供各后端共用。
 
 ```ts
-/** 沙箱后端类型 */
+/**
+ * 沙箱后端类型
+ *
+ * - 'auto'   ：自动选择。启动时按 bwrap → docker → direct 顺序探测，
+ *              选用第一个可用后端（见 5.2 后端选择流程）。
+ * - 'bwrap'  ：Bubblewrap。基于 Linux bwrap 的最小特权容器，隔离文件
+ *              系统/命名空间/网络，无需 root，Linux 上首选。
+ * - 'docker' ：Docker 容器。隔离性更强、跨平台；需 docker 可执行文件
+ *              与 daemon 可达，远程部署/多租户场景推荐。
+ * - 'direct' ：直连模式。不隔离，直接交宿主 exec 执行，作为最后兜底
+ *              降级方案，并保留黑名单校验。
+ */
 export type SandboxType = 'auto' | 'bwrap' | 'docker' | 'direct';
 
-/** 执行模式 */
+/**
+ * 执行模式
+ *
+ * - 'command'    ：一次性命令模式。每次工具调用新建沙箱 → 执行单条命令
+ *                  → 销毁，隔离最干净，适合简单的 bash/python 单次调用。
+ * - 'persistent' ：持久化模式。同一 conversation 内复用同一沙箱实例
+ *                  （open 一次、多次执行），任务结束再 dispose，适合需要
+ *                  保留环境状态（安装的包、变量、文件）的 agent 工作流。
+ */
 export type SandboxMode = 'command' | 'persistent';
 
-/** 单次执行请求 */
+/**
+ * 单次执行请求：描述“要跑什么、以什么资源约束跑”。
+ * 除 command 外所有字段均可选，缺省时由 SANDBOX_DEFAULTS 兜底。
+ */
 export interface SandboxRunOptions {
+  /** 必填。要执行的 shell 命令字符串，直接传给沙箱内的 shell。 */
   command: string;
-  /** 宿主持久化 workspace 的绝对路径 */
-  workdir?: string;
+  /**
+   * 宿主侧 workspace 的绝对路径（由 SandboxScope.workspace 提供，如
+   * /root/.miniclaw/<conversationId>/workspace）。
+   * 后端会将该宿主目录绑定挂载到沙箱内的 guestWorkdir（/workspace），
+   * 命令在沙箱内以 /workspace 为工作目录执行。
+   * 注意区分两侧路径：宿主侧 = 真实磁盘路径；客户侧（沙箱内）= /workspace。
+   */
+  hostWorkspace?: string;
+  /**
+   * 只读挂载列表：把宿主路径 host 以只读方式挂载到沙箱内 guest。
+   * 用于让沙箱读取宿主预置资源（代码库、数据集、工具链），但禁止修改宿主。
+   */
   readOnlyMounts?: Array<{ host: string; guest: string }>;
+  /**
+   * 环境变量白名单（调用方已过滤掉敏感变量，如 API_KEY、MINICLAW_API_KEY）。
+   * 注入沙箱进程，提供任务运行所需的最小环境。
+   */
   env?: Record<string, string>;
+  /** 命令超时（毫秒），默认 30000。超时强制终止进程，结果 timedOut=true。 */
   timeoutMs?: number;
+  /**
+   * stdout+stderr 输出截断上限（字节），默认 10MB。
+   * 超过则截断，结果 truncated=true，防止 LLM 上下文被海量输出淹没。
+   */
   maxOutputBytes?: number;
+  /**
+   * 是否允许网络访问，默认 false（断网）。
+   * true 时后端才放行网络（bwrap 不卸载网络命名空间 / docker 不设 --network none），
+   * 防止 agent 偷偷外联。
+   */
   network?: boolean;
+  /** 内存上限（字节），默认 512MB。映射为 prlimit --as / docker --memory。 */
   memoryLimitBytes?: number;
+  /** CPU 配额百分比，默认 100（单核满）。映射为 prlimit --cpu / docker --cpus。 */
   cpuQuotaPercent?: number;
+  /** 最大进程数，默认 64。映射为 prlimit --nproc / docker --pids-limit，防 fork 炸弹。 */
   maxProcesses?: number;
 }
 
-/** 执行结果 */
+/**
+ * 执行结果：描述“命令跑完的结果”。
+ */
 export interface SandboxResult {
+  /** 命令退出码。0 表示成功，非 0 表示失败，上层据此判断工具是否执行成功。 */
   exitCode: number;
+  /** 标准输出。工具执行结果返回给 LLM 的主要载体。 */
   stdout: string;
+  /** 标准错误输出。用于诊断失败原因，通常与 stdout 合并回传给 LLM。 */
   stderr: string;
-  /** 是否因超时被终止 */
+  /** 是否因超时被终止。true 时上层需告知 LLM“命令超时”，而非误报为正常失败。 */
   timedOut: boolean;
-  /** 是否因超过 maxOutputBytes 被截断 */
+  /**
+   * 是否因超过 maxOutputBytes 被截断。true 时提示 LLM“输出被截断”，
+   * 避免其基于不完整输出做错误推理。
+   */
   truncated: boolean;
-  /** 实际执行的后端名，用于日志与审计 */
+  /**
+   * 实际执行的后端名（如 'bwrap' / 'docker' / 'direct'），用于日志与审计，
+   * 尤其明确 auto 降级后实际走了哪条路径。
+   */
   backend: string;
 }
 
-/** 所有后端必须实现的契约 */
+/**
+ * 所有后端必须实现的契约。direct / bubblewrap / docker 三种实现
+ * 面向此接口编程，使 tools.ts 可无缝替换后端。
+ */
 export interface Sandbox {
+  /** 后端标识名（'bwrap' / 'docker' / 'direct'），用于回填 result.backend 与日志。 */
   readonly name: string;
+  /** 探测当前环境是否可用（bwrap 是否安装、docker daemon 是否可达）。 */
   isAvailable(): Promise<boolean>;
+  /** 核心方法：执行一次命令并返回结果。资源限制、挂载、环境注入均在此完成。 */
   run(opts: SandboxRunOptions): Promise<SandboxResult>;
+  /** 可选生命周期清理钩子。persistent 模式用于关闭沙箱、清理临时资源。 */
   dispose?(): Promise<void>;
 }
 
-/** 全局默认值 */
+/**
+ * 全局默认值。as const 使各值成为字面量只读类型，避免被误改，
+ * 各后端可安全复用。
+ */
 export const SANDBOX_DEFAULTS = {
+  /** 默认超时 30 秒，与旧实现 execAsync 的 timeout: 30000 一致。 */
   timeoutMs: 30_000,
+  /** 默认输出上限 10MB，与旧实现 maxBuffer: 1024*1024*10 一致。 */
   maxOutputBytes: 10 * 1024 * 1024,
+  /** 默认内存上限 512MB，对应 prlimit --as=536870912。 */
   memoryLimitBytes: 512 * 1024 * 1024,
+  /** 默认 CPU 配额 100%（单核）。 */
   cpuQuotaPercent: 100,
+  /** 默认最大进程数 64，对应 prlimit --nproc=64。 */
   maxProcesses: 64,
-  /** 沙箱内工作目录 */
+  /**
+   * 沙箱内统一工作目录（固定值）。宿主的 conversation workspace 被挂载到该路径，
+   * 沙箱内命令始终在此执行，与 hostWorkspace 字段无关。
+   */
   guestWorkdir: '/workspace',
 } as const;
 ```
+
+#### 类型职责小结
+
+| 维度 | 类型 | 说明 |
+|------|------|------|
+| 输入侧 | `SandboxRunOptions` | 9 个可选项 + `command` 必填项 |
+| 输出侧 | `SandboxResult` | 6 个字段，含 `timedOut` / `truncated` / `backend` 三个诊断字段 |
+| 能力侧 | `Sandbox` | `name` / `isAvailable` / `run` / `dispose?` 四个成员 |
+| 选择侧 | `SandboxType` | 4 种后端（auto / bwrap / docker / direct） |
+| 生命周期侧 | `SandboxMode` | 2 种模式（command / persistent） |
+| 兜底侧 | `SANDBOX_DEFAULTS` | 6 个默认值（timeout / 输出 / 内存 / CPU / 进程数 / guestWorkdir） |
+
+三组类型共同构成第 5 章沙箱抽象层的“契约”：
+
+- **调用方（`tools.ts`）** 只面向 `Sandbox` 接口与 `SandboxRunOptions` / `SandboxResult` 编程；
+- **实现方（direct / bubblewrap / docker）** 各自实现 `Sandbox`，读取同一份 `SANDBOX_DEFAULTS`；
+- **配置方（`cli.ts` / `server.ts` / 环境变量）** 通过 `SandboxType` 选择后端、通过 `SandboxMode` 决定生命周期。
+
+`timedOut` / `truncated` / `backend` 三个诊断字段尤其重要：它们让 agent 能区分“命令正常失败”“被超时强杀”“输出被截断”三种情况，并让审计日志能追溯实际执行路径。
 
 ### 9.3 新增：`src/sandbox/scope.ts`
 
@@ -799,7 +897,7 @@ export class DirectSandbox implements Sandbox {
       const { stdout, stderr } = await execAsync(opts.command, {
         timeout: timeoutMs,
         maxBuffer,
-        cwd: opts.workdir,
+        cwd: opts.hostWorkspace,
         // direct 模式保留宿主环境，仅叠加显式传入的变量
         env: { ...process.env, ...opts.env },
       });
@@ -847,6 +945,18 @@ const SYSTEM_RO_BINDS = [
 
 export class BubblewrapSandbox implements Sandbox {
   readonly name = 'bwrap';
+  /**
+   * prlimit 可用性缓存（三态）：
+   * - undefined：尚未探测过（懒探测）；
+   * - true      ：宿主存在 prlimit 二进制，可用；
+   * - false     ：不存在，需退化为纯 bwrap（由 systemd 的 MemoryMax 兜底）。
+   *
+   * 由 hasPrlimit() 惰性初始化：首次调用时执行一次
+   * `prlimit --version` 探测并缓存结果，后续 run() 直接复用，
+   * 避免每条命令都重复启动探测进程。
+   * wrapWithLimits() 据此决定是否用 prlimit 包装 bwrap，以施加
+   * 内存（--as）/进程数（--nproc）/CPU 时间（--cpu）限制。
+   */
   private prlimitAvailable?: boolean;
 
   async isAvailable(): Promise<boolean> {
@@ -862,7 +972,7 @@ export class BubblewrapSandbox implements Sandbox {
     const timeoutMs = opts.timeoutMs ?? SANDBOX_DEFAULTS.timeoutMs;
     const maxOutputBytes = opts.maxOutputBytes ?? SANDBOX_DEFAULTS.maxOutputBytes;
 
-    const hostWorkdir = opts.workdir ?? process.cwd();
+    const hostWorkdir = opts.hostWorkspace ?? process.cwd();
     fs.mkdirSync(hostWorkdir, { recursive: true, mode: 0o700 });
 
     const argv = this.buildArgv(opts, hostWorkdir);
@@ -993,7 +1103,7 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
     'done\n';
 
   async open(opts: SandboxRunOptions): Promise<void> {
-    const hostWorkdir = opts.workdir ?? process.cwd();
+    const hostWorkdir = opts.hostWorkspace ?? process.cwd();
     fs.mkdirSync(hostWorkdir, { recursive: true, mode: 0o700 });
 
     const argv = this.buildArgv(
@@ -1056,7 +1166,7 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
 // beginScope 时
 if (this.settings.mode === 'persistent') {
   await (this.sandbox as BubblewrapPersistentSandbox).open({
-    workdir: this.scope.workspace,
+    hostWorkspace: this.scope.workspace,
     network: this.settings.allowNet,
     env: this.buildSafeEnv(),
   });
@@ -1236,7 +1346,7 @@ export { SandboxScope } from './scope';
 +    const sandbox = await this.sandboxInstance();
 +    const result = await sandbox.run({
 +      command,
-+      workdir: this.scope.workspace,
++      hostWorkspace: this.scope.workspace,
 +      network: this.options.allowNet,
 +      timeoutMs: this.options.timeoutMs,
 +      maxOutputBytes: this.options.maxOutputBytes,
@@ -1289,7 +1399,7 @@ export { SandboxScope } from './scope';
 +    try {
 +      const result = await sandbox.run({
 +        command: `python3 ${SANDBOX_DEFAULTS.guestWorkdir}/${fileName}`,
-+        workdir: this.scope.workspace,
++        hostWorkspace: this.scope.workspace,
 +        network: this.options.allowNet,
 +        timeoutMs: this.options.timeoutMs,
 +        maxOutputBytes: this.options.maxOutputBytes,
@@ -1940,7 +2050,7 @@ export async function resolveSandbox(pref = process.env.MINICLAW_SANDBOX || 'aut
 | `resolveSandbox('bwrap')` 且 bwrap 缺失 | 抛错 |
 | `resolveSandbox('auto')` 且全部缺失 | 返回 `DirectSandbox` 并 WARN |
 | `buildSafeEnv()` | 不含 `LLM_API_KEY` / `MINICLAW_API_KEY` |
-| workdir 规范化 | `../../etc` 被拒绝 |
+| hostWorkspace 规范化 | `../../etc` 被拒绝 |
 | 输出超限 | `truncated=true` |
 | 超时 | `timedOut=true`，进程被终止 |
 
@@ -2002,7 +2112,7 @@ miniclaw execute --sandbox bwrap "python3 -c 'print(sum(range(10)))'"
 | 1 | 是否把 `file_*` 工具也纳入沙箱 | (a) 保持宿主 + 路径白名单 (b) 全量映射进沙箱 | 先 (a)，P4 再评估 |
 | 2 | 网络策略是否需要白名单 | (a) 全断网 (b) 按域名白名单放行 | 先 (a)，确有需求再加 |
 | 3 | `SystemPrompt` 是否提示“你在沙箱内” | (a) 提示 (b) 不提示 | 建议 (a)，可减少无效尝试 |
-| 4 | 沙箱内是否保留 `/tmp` 持久化 | (a) tmpfs（不持久） (b) 映射 workdir | 建议 (a) |
+| 4 | 沙箱内是否保留 `/tmp` 持久化 | (a) tmpfs（不持久） (b) 映射 hostWorkspace | 建议 (a) |
 | 5 | 后端选择在 server 多请求间是否共享 | (a) 全局单例 (b) 每请求 | 建议 (a) |
 | 6 | 是否在 P2 提供 `persistent` 执行模式 | (a) 仅 `command` (b) 两者都支持 | 建议 (b)，`command` 保持默认 |
 | 7 | conversation 结束后是否保留 workspace | (a) 一律清理 (b) 按 `KEEP_WORKSPACE` 保留 | 建议 (b)，默认清理 |
