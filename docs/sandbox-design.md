@@ -922,6 +922,24 @@ export class DirectSandbox implements Sandbox {
 
 核心后端。`run()` 只做三件事：拼装 argv、套上资源限制、执行并归一化结果。
 
+> 对内核机制不熟悉？逐段通俗讲解见 [`sandbox-code-walkthrough.md`](./sandbox-code-walkthrough.md) 第 4 节，本节的代码与其逐行对应。
+
+在阅读代码前，先建立这组内核原语的直觉 —— bwrap 本身几乎不"实现"安全，它只是这些内核特性的**组装器**。
+
+| 原语 | 内核机制 | 在 miniclaw 里的作用 |
+|------|----------|---------------------|
+| mount ns | `CLONE_NEWNS` | 每个沙箱有独立挂载表，改不到宿主 `/` |
+| bind mount | `MS_BIND`，只读再 `MS_REMOUNT\|MS_RDONLY` | 把宿主路径"映射"进沙箱，可选只读 |
+| user ns | `CLONE_NEWUSER` | **非特权**用户也能在 ns 内获得 `CAP_SYS_ADMIN` 来执行 mount；ns 内的 root 在宿主上仍是普通用户 |
+| PID ns | `CLONE_NEWPID` | 沙箱内只看得见自己的进程，看不到也杀不掉宿主进程 |
+| IPC ns | `CLONE_NEWIPC` | 隔离 System V IPC 与 POSIX 共享内存，切断侧信道 |
+| UTS ns | `CLONE_NEWUTS` | 隔离 hostname / NIS 域名 |
+| network ns | `CLONE_NEWNET` | 独立网络栈：没有网卡、没有路由，等价于断网 |
+| capability | `capset` | `--cap-drop ALL` 丢弃全部特权位，uid=0 也无法提权 |
+| rlimit | `RLIMIT_AS` / `NPROC` / `CPU` | 由 `prlimit` 施加**进程级**资源上限（bwrap 本身不做） |
+
+> **关于参数顺序**：bwrap 先解析全部参数、统一创建所需命名空间，再按 argv 顺序执行挂载，最后 exec 命令。因此 `--unshare-*` 与挂载参数谁先写不影响正确性；但**挂载之间的相对顺序有效**（后者覆盖前者）。
+
 ```ts
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -930,7 +948,20 @@ import { Sandbox, SandboxResult, SandboxRunOptions, SANDBOX_DEFAULTS } from './t
 
 const execFileAsync = promisify(execFile);
 
-/** 只读挂载的系统目录，不存在则跳过（兼容不同发行版布局） */
+/**
+ * 只读挂载的系统目录。
+ *
+ * 为什么不直接 --ro-bind / /？
+ *   整根只读挂载会把宿主的一切（/etc/passwd、~/.ssh、.env、其他项目）
+ *   暴露给沙箱，等于没隔离。这里只挑"运行命令所必需"的最小集合：
+ *     - /usr /bin /sbin /lib /lib64：可执行文件与动态库
+ *     - /etc/ld.so.cache            ：动态链接器缓存，缺了会导致库找不到
+ *     - /etc/alternatives           ：Debian/Ubuntu 的软链中转目录
+ *     - /etc/ssl /etc/ca-certificates：TLS 根证书（若需联网或校验签名）
+ *
+ * 各目录是否存在由运行时判断：例如部分镜像没有 /lib64，
+ * 对不存在的源路径做 bind 会让 bwrap 直接报错退出。
+ */
 const SYSTEM_RO_BINDS = [
   '/usr',
   '/bin',
@@ -959,6 +990,21 @@ export class BubblewrapSandbox implements Sandbox {
    */
   private prlimitAvailable?: boolean;
 
+  /**
+   * 探测 bwrap 是否可用。
+   *
+   * 只执行 `--version`，不创建任何命名空间，开销极小。
+   * 返回 false 的常见原因：
+   *   1. 未安装 bubblewrap；
+   *   2. 内核禁用了非特权 user namespace
+   *      （`kernel.unprivileged_userns_clone=0`，或被容器 runtime 的 seccomp 拦截）；
+   *   3. 部分加固内核通过 AppArmor 限制非特权用户创建 user namespace，
+   *      此时需要为 bwrap 单独放行（Ubuntu 24.04 的
+   *      `kernel.apparmor_restrict_unprivileged_userns=1` 就属于这种情况）。
+   *
+   * 注意这里只探测"能不能跑"，不验证隔离是否真的生效；
+   * 隔离效果需要用 14.2 节的集成测试来验证。
+   */
   async isAvailable(): Promise<boolean> {
     try {
       await execFileAsync('bwrap', ['--version'], { timeout: 5_000 });
@@ -968,10 +1014,24 @@ export class BubblewrapSandbox implements Sandbox {
     }
   }
 
+  /**
+   * 执行一条命令，返回结构化结果。
+   *
+   * 为什么用 execFile 而不是 exec（这是一个安全要点，不是风格问题）：
+   *   exec()     → 内部走 `/bin/sh -c "<command>"`，命令串会先被【沙箱外的宿主 shell】
+   *                解析一遍。`$(...)`、反引号、管道都会在进入沙箱之前就被求值，
+   *                等于给了一条绕过隔离的执行路径。
+   *   execFile() → 直接 execve，argv 原样传给 bwrap，中间没有任何 shell。
+   *
+   * 沙箱内的 shell 由我们在 argv 末尾显式指定（`/bin/bash -c`），它运行在沙箱内部，
+   * 这是预期行为；而"宿主侧再解析一次"才是必须避免的。
+   */
   async run(opts: SandboxRunOptions): Promise<SandboxResult> {
     const timeoutMs = opts.timeoutMs ?? SANDBOX_DEFAULTS.timeoutMs;
     const maxOutputBytes = opts.maxOutputBytes ?? SANDBOX_DEFAULTS.maxOutputBytes;
 
+    // 宿主侧的 conversation workspace。
+    // 0700：只有服务运行用户可进入，避免同机其他账户窥探任务产物。
     const hostWorkdir = opts.hostWorkspace ?? process.cwd();
     fs.mkdirSync(hostWorkdir, { recursive: true, mode: 0o700 });
 
@@ -980,9 +1040,23 @@ export class BubblewrapSandbox implements Sandbox {
 
     try {
       const { stdout, stderr } = await execFileAsync(file, args, {
+        // wall-clock 超时：到点后由 Node 向子进程发送下面的 killSignal
         timeout: timeoutMs,
+        // 必须用 SIGKILL，而不是 execFile 默认的 SIGTERM：
+        //   命令串里可能包含会捕获/忽略 SIGTERM 的 shell 内建或子进程，
+        //   而信号未必能完整转发到沙箱内的整棵进程树。
+        //   SIGKILL 不可捕获、不可忽略，能确保超时后进程真正消失。
+        //   （随之产生的僵尸进程由 bwrap 在新 PID 命名空间里的 init 进程回收）
         killSignal: 'SIGKILL',
+        // 输出上限：超限时 Node 会杀掉子进程并抛 ERR_CHILD_PROCESS_STDIO_MAXBUFFER。
+        // 防的是 `yes`、`cat /dev/urandom` 这类输出洪泛把宿主内存打爆。
         maxBuffer: maxOutputBytes,
+        // 子进程的环境变量【完全由此处决定】，默认不继承 process.env。
+        // 这是"密钥不进沙箱"的关键一环：
+        //   LLM_API_KEY / MINICLAW_API_KEY 等不会出现在沙箱内，
+        //   即使命令被提示注入操纵，也读不到凭据。
+        // 注意 env 是替换语义（不是合并），所以必须显式给出 PATH，
+        // 否则沙箱内连 `ls` 都可能因找不到命令而失败。
         env: {
           PATH: opts.env?.PATH ?? '/usr/local/bin:/usr/bin:/bin',
           ...opts.env,
@@ -994,43 +1068,99 @@ export class BubblewrapSandbox implements Sandbox {
     }
   }
 
-  /** 拼装 bwrap 参数，顺序即语义，勿随意调整。子类复用，故为 protected */
+  /**
+   * 拼装 bwrap 参数。
+   *
+   * 分组顺序是"挂载 → 隔离 → 加固 → 命令"，仅为可读性；
+   * 正确性只依赖挂载操作之间的相对顺序（详见本节开头的说明）。
+   * 子类（persistent 模式）复用此方法，故为 protected。
+   */
   protected buildArgv(opts: SandboxRunOptions, hostWorkdir: string): string[] {
     const guest = SANDBOX_DEFAULTS.guestWorkdir;
     const argv: string[] = [];
 
-    // 1. 系统目录只读
+    // ── 1. 只读挂载系统目录 ──────────────────────────────────────
+    // `--ro-bind SRC DEST` 等价于 bind mount 后再 remount 为只读。
+    // 沙箱内的进程仍需要这些路径才能跑起来（动态链接器找 /lib，
+    // TLS 找 /etc/ssl），但它们绝不能可写 —— 否则一条命令就能替换
+    // 系统二进制或植入持久化后门。
     for (const p of SYSTEM_RO_BINDS) {
       if (fs.existsSync(p)) argv.push('--ro-bind', p, p);
     }
+    // 调用方额外声明的只读路径，例如把项目源码以只读方式暴露给沙箱
     for (const m of opts.readOnlyMounts ?? []) {
       argv.push('--ro-bind', m.host, m.guest);
     }
 
-    // 2. 唯一可写目录
+    // ── 2. 唯一可写目录 ──────────────────────────────────────────
+    // `/workspace` 是沙箱内唯一可写的位置，对应宿主上的 conversation workspace。
+    // `--dir` 先建出该目录，`--bind` 再用宿主目录的可写 bind mount 覆盖它。
+    // bwrap 其实会自动补建 bind 目的地，显式 `--dir` 是为了不依赖该隐式行为，
+    // 也让"这里会有一个目录"这一意图在参数里可见。
     argv.push('--dir', guest, '--bind', hostWorkdir, guest);
 
-    // 3. 基础设备
+    // ── 3. 基础伪文件系统 ────────────────────────────────────────
+    // --proc /proc ：挂载全新的 procfs。必须是新的 —— 若沿用宿主 /proc，
+    //                沙箱内 `ps` 能看到全部宿主进程，其命令行与环境变量
+    //                可能直接泄露密钥。
+    // --dev /dev   ：挂载最小化的设备集（/dev/null、/dev/zero、/dev/urandom、
+    //                /dev/tty 等），避免接触到 /dev/sda、/dev/mem 这类真实设备。
+    // --tmpfs /tmp ：内存文件系统。既不落盘、不留残留，也看不到宿主 /tmp
+    //                （宿主 /tmp 常存放着其他任务或用户的可读文件）。
+    //                注意 tmpfs 占用内存，会计入 cgroup 的 MemoryMax。
     argv.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp');
 
-    // 4. 命名空间隔离（默认断网）
+    // ── 4. 命名空间隔离 ──────────────────────────────────────────
+    // 每个开关对应内核的一个 CLONE_NEW* 标志，含义见本节开头的对照表。
+    // --unshare-pid：新 PID 命名空间。沙箱内只看得见自己的进程，
+    //                既无法 ps 宿主进程，也无法 kill 它们。
+    // --unshare-ipc：新 IPC 命名空间。隔离 System V 信号量/消息队列与
+    //                POSIX 共享内存，切断跨边界通信与侧信道。
+    // --unshare-uts：新 UTS 命名空间。隔离 hostname，既减少信息泄露，
+    //                也避免沙箱内改主机名影响宿主。
     argv.push('--unshare-pid', '--unshare-ipc', '--unshare-uts');
+
+    // --unshare-net：新网络命名空间，等价于断网。
+    //   新的网络栈中没有任何来自宿主的网卡与路由，只剩一个处于 down 状态的
+    //   loopback；由于已 `--cap-drop ALL`（没有 CAP_NET_ADMIN），沙箱内也无法
+    //   把它启用。因此：无法外连（防数据外传）、无法访问内网（防 SSRF）、
+    //   甚至连 localhost 服务也起不来。
+    //   需要联网必须显式设置 network: true，这属于放宽策略，应单独审计。
     if (!opts.network) argv.push('--unshare-net');
 
-    // 5. 安全加固
+    // ── 5. 安全加固 ──────────────────────────────────────────────
+    // --die-with-parent：为沙箱进程设置 PR_SET_PDEATHSIG(SIGKILL)，
+    //   bwrap 退出时由内核自动终止沙箱内的整棵进程树 —— 于是 Node 侧
+    //   超时 kill 掉 bwrap，就不会留下孤儿进程。
+    // --new-session：沙箱内调用 setsid() 脱离控制终端。既防止 TIOCSTI
+    //   终端注入（沙箱进程向父终端伪造键盘输入），也避免它进入前台进程组。
+    // --cap-drop ALL：丢弃全部 capability（bounding / permitted / effective）。
+    //   即使沙箱内 uid 为 0（user namespace 里的"root"），也没有任何特权；
+    //   它在宿主上的真实身份始终是非特权的服务账户。
     argv.push('--die-with-parent', '--new-session', '--cap-drop', 'ALL');
 
-    // 6. 工作目录与命令
+    // ── 6. 工作目录与命令 ────────────────────────────────────────
+    // `--` 是选项终止符：其后的参数原样交给 execve，不会被 bwrap 当作自己的
+    // 选项解析（否则命令里出现的 `--foo` 会被误认为是 bwrap 参数）。
+    // 这里的 /bin/bash 是沙箱内那份只读挂载的 bash，而非宿主上可能被改动的 shell。
     argv.push('--chdir', guest, '--', '/bin/bash', '-c', opts.command);
 
     return argv;
   }
 
   /**
-   * bwrap 不做资源限制，用 prlimit 补足。
-   * prlimit 不可用时退化为纯 bwrap（由 systemd 的 MemoryMax 兜底）。
+   * bwrap 只做命名空间隔离，【不做资源限制】—— 沙箱内的 `while true`
+   * 依然能吃满 CPU，一次大内存分配依然能让整机 OOM。
+   * 因此在 exec bwrap 之前，先用 prlimit 给自身设好 rlimit，三条限制会
+   * 沿 fork/exec 链被沙箱内所有进程继承。
+   *
+   * prlimit 用 exec 替换自身，不产生额外中间进程，所以 bwrap 的父进程
+   * 仍然是 Node —— 这一点很重要，它保证了 `--die-with-parent` 的语义不被破坏。
+   *
+   * prlimit 不可用时退化为纯 bwrap，此时资源上限由 systemd 的 MemoryMax 兜底。
+   * 子类（persistent 模式）复用此方法，故为 protected。
    */
-  private async wrapWithLimits(
+  protected async wrapWithLimits(
     file: string,
     args: string[],
     opts: SandboxRunOptions,
@@ -1039,18 +1169,38 @@ export class BubblewrapSandbox implements Sandbox {
     if (!(await this.hasPrlimit())) return { file, args };
 
     const limits: string[] = [];
+
+    // RLIMIT_AS：虚拟地址空间上限（注意不是常驻内存 RSS）。
+    //   优点：内核在 mmap/brk 时直接拒绝，零成本兜底。
+    //   缺点：JVM、Go 运行时、部分内存分配器会预留大量虚拟地址，
+    //        即使实际 RSS 很小也可能触碰上限而失败。
+    //   结论：它适合"防失控"，不能当作精确的内存计量；
+    //        精确值应交给 cgroup 的 MemoryMax（见 7.2 节）。
     const mem = opts.memoryLimitBytes ?? SANDBOX_DEFAULTS.memoryLimitBytes;
     if (mem > 0) limits.push(`--as=${mem}`);
 
+    // RLIMIT_NPROC：该用户可创建的进程/线程数上限，用于防 fork 炸弹。
+    //   注意内核是按【真实 UID】全局计数的，而 user namespace 内的 uid 会映射回
+    //   宿主的服务账户，所以这个值统计的是"该宿主账户下的所有进程"，
+    //   设得过小会连带影响 miniclaw 自身的其他进程。
+    //   需要精确的进程数控制时，应改用 cgroup 的 pids.max（TasksMax）。
     const procs = opts.maxProcesses ?? SANDBOX_DEFAULTS.maxProcesses;
     if (procs > 0) limits.push(`--nproc=${procs}`);
 
-    // CPU 时间以秒计，取超时值作为上限，防 while true 绕过 wall-clock 超时
+    // RLIMIT_CPU：累计 CPU 时间（秒）上限，超限时先发 SIGXCPU、再 SIGKILL。
+    //   与上面的 wall-clock 超时互补：即使 Node 侧定时器因事件循环被阻塞
+    //   而延迟触发，内核仍会在 CPU 时间耗尽时终止进程。
     limits.push(`--cpu=${Math.max(1, Math.ceil(timeoutMs / 1000))}`);
 
     return { file: 'prlimit', args: [...limits, '--', file, ...args] };
   }
 
+  /**
+   * 探测并缓存 prlimit 是否可用。
+   *
+   * 探测失败一律视为"不可用"：宁可退化成纯 bwrap（少一层资源限制），
+   * 也不要因为探测异常而让所有命令执行失败。
+   */
   private async hasPrlimit(): Promise<boolean> {
     if (this.prlimitAvailable === undefined) {
       try {
@@ -1063,10 +1213,23 @@ export class BubblewrapSandbox implements Sandbox {
     return this.prlimitAvailable;
   }
 
+  /**
+   * 把 execFile 抛出的异常归一化为 SandboxResult。
+   *
+   * execFile 在三种情况下会 reject，三者都要转成结构化结果，
+   * 交给上层（ToolExecutor.formatResult）决定如何呈现，而不是把原始异常
+   * 直接抛给模型 —— 模型看不懂 Node 的 Error 对象。
+   *   1. 命令退出码非 0        → error.code 为数字，stdout/stderr 仍有值；
+   *   2. 超时被 killSignal 杀掉 → Node 置 error.killed = true；
+   *   3. 输出超过 maxBuffer     → error.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'。
+   */
   private toResult(error: any): SandboxResult {
+    // killed 只在"Node 主动 kill（超时）"时为 true；
+    // 再校验信号为 SIGKILL，避免把"命令自己收到 SIGKILL"误判成超时。
     const timedOut = error.killed === true && error.signal === 'SIGKILL';
     const truncated = error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
     return {
+      // 超时统一映射为 124（沿用 GNU timeout 约定），便于日志与告警按退出码聚合
       exitCode: typeof error.code === 'number' ? error.code : timedOut ? 124 : 1,
       stdout: error.stdout ?? '',
       stderr: error.stderr ?? '',
@@ -1080,28 +1243,104 @@ export class BubblewrapSandbox implements Sandbox {
 
 ### 9.6 persistent 模式
 
-`persistent` 模式在沙箱内常驻一个 shell，后续命令通过 stdin 投递，从而保留 `cd`、环境变量与后台进程。
+`command` 模式每条命令都在全新的命名空间里执行，因此**进程与环境状态不会保留**：`cd` 失效、`export` 失效、`npm run dev &` 起的服务立刻被回收。`persistent` 模式补的正是这一块——沙箱在整个 conversation 期间不退出，内里留一个常驻 shell 逐条接收命令。
+
+一句话概括：**`command` 模式是"每次开一间房"，`persistent` 模式是"开一间房、留一个服务员"。**
+
+```mermaid
+sequenceDiagram
+    participant N as Node（ToolExecutor）
+    participant B as bwrap + 沙箱内常驻 bash
+    Note over N,B: open()：开房，启动常驻 shell
+    N->>B: 写入一行 true（握手探活）
+    B-->>N: 输出 + __MCL_END__:0
+    Note over N,B: 每条命令：投递一行、等一个标记
+    N->>B: 写入 cd /workspace && export FOO=bar
+    B-->>N: 输出 + __MCL_END__:0
+    N->>B: 写入 echo $FOO
+    B-->>N: bar + __MCL_END__:0
+    Note over N,B: close()：关房，整棵进程树一并回收
+    N->>B: SIGKILL
+```
 
 ```ts
+import * as fs from 'fs';
 import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
+import { SandboxRunOptions, SANDBOX_DEFAULTS } from './types';
+import { BubblewrapSandbox } from './bubblewrap';
 
-/** 输出分帧标记 */
+/**
+ * 输出分帧标记（frame marker）。
+ *
+ * 沙箱内的 shell 每执行完一条命令，就往输出里追加一行 `__MCL_END__:<退出码>`。
+ * 宿主侧靠这一行把连续不断的字节流切开，判断"哪一段输出属于哪一条命令"。
+ * 它是本模式唯一需要双方共同遵守的约定（协议）。
+ *
+ * 之所以不用"读到 EOF 就算结束"，是因为管道在整个会话期间不会关闭，
+ * 只有进程退出才有 EOF —— 那样第二条命令就永远等不到结果了。
+ */
 const END_MARK = '__MCL_END__';
 
 export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
   readonly name = 'bwrap-persistent';
 
+  /** bwrap 进程句柄；undefined 表示尚未 open() 或已 close() */
   private child?: ChildProcessWithoutNullStreams;
+
+  /**
+   * 尚未消费的原始输出。
+   *
+   * 管道是流式的：一次 `data` 事件可能只送来半行（例如只收到 `__MCL_END__`，
+   * 后面的 `:0\n` 还在路上）。所以不能来什么解析什么，必须先攒在缓冲里，
+   * 等到能定位出一个完整的标记行时再出结果。
+   */
   private buffer = '';
+
+  /**
+   * 当前等待结果的那条命令的回调。
+   * 同一时刻最多挂一个 —— 命令是串行执行的，这也顺便构成了并发保护。
+   */
   private pending?: (r: { output: string; exitCode: number }) => void;
 
-  /** 沙箱内常驻 shell：从 stdin 读一行、执行、打印退出码 */
+  /**
+   * 会话是否已经"脏"了。
+   *
+   * 触发场景：某条命令超时。此时我们只是放弃了等待，沙箱里那条命令其实还在跑；
+   * 它迟到的输出会被下一次 send() 误当成新命令的结果（串味）。
+   * 因此超时后必须标记为脏，要求上层 close() 重建沙箱，而不是继续复用。
+   */
+  private dirty = false;
+
+  /**
+   * 沙箱内常驻的 shell 脚本。
+   *
+   * 逻辑极简：循环「读一行 → 执行 → 打印标记」。
+   * 关键就在于这个 while 循环让 shell 进程**不退出**，于是它所在的命名空间
+   * （PID / 网络 / 挂载视图）在整个 conversation 期间持续存活 —— 这才是
+   * persistent 模式能保留 `cd`、环境变量、后台进程的根本原因。
+   *
+   * 三处细节：
+   *   - `IFS= read -r`：`-r` 关闭反斜杠转义（否则命令里的 `\` 会被吞掉），
+   *     `IFS=` 防止行首行尾的空格被裁掉。
+   *   - `2>&1`：把 stderr 并进 stdout。因为宿主侧只解析一条流，
+   *     合并后顺序才是确定的；分开读会在两个管道间交错、乱序。
+   *   - `$?`：上一条命令的退出码，随标记一起回传，供上层判断成败。
+   *   - 用字符串拼接而非模板字符串：模板字符串里的 `${...}` 会被 TypeScript
+   *     当成插值展开，而这里要的是原样的 shell 语法。
+   */
   static readonly SCRIPT =
     'while IFS= read -r __mcl_cmd; do\n' +
     '  eval "$__mcl_cmd" 2>&1\n' +
     '  printf \'\\n__MCL_END__:%d\\n\' "$?"\n' +
     'done\n';
 
+  /**
+   * 开门：启动常驻沙箱。
+   *
+   * 与 command 模式的差别只有一处：argv 末尾的「命令」从用户命令换成了 SCRIPT。
+   * 挂载表、命名空间、capability 等隔离参数完全复用父类 buildArgv()，
+   * 因此两种模式的安全边界一致，不存在"persistent 模式更弱"的问题。
+   */
   async open(opts: SandboxRunOptions): Promise<void> {
     const hostWorkdir = opts.hostWorkspace ?? process.cwd();
     fs.mkdirSync(hostWorkdir, { recursive: true, mode: 0o700 });
@@ -1111,34 +1350,87 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
       hostWorkdir,
     );
 
-    this.child = spawn('bwrap', argv, {
+    // 与 command 模式保持一致：先套 prlimit（内存 / 进程数 / CPU 上限）再 exec bwrap。
+    // persistent 模式下沙箱活得更久，资源限制反而更重要。
+    const { file, args } = await this.wrapWithLimits(
+      'bwrap',
+      argv,
+      opts,
+      opts.timeoutMs ?? SANDBOX_DEFAULTS.timeoutMs,
+    );
+
+    this.child = spawn(file, args, {
+      // 三条标准流转成管道：
+      //   stdin  → 往里写命令
+      //   stdout → 读结果（脚本已 2>&1，正常情况只走这里）
+      //   stderr → 兜底读 bwrap 自身的报错（那部分不经过沙箱内 shell，不带标记）
       stdio: ['pipe', 'pipe', 'pipe'],
+      // 同 command 模式：环境变量完全由这里决定，宿主密钥不会进沙箱
       env: { PATH: opts.env?.PATH ?? '/usr/local/bin:/usr/bin:/bin', ...opts.env },
     });
 
-    const onData = (chunk: Buffer) => {
-      this.buffer += chunk.toString();
-      const idx = this.buffer.indexOf(END_MARK);
-      if (idx === -1) return;
-      const tail = this.buffer.slice(idx);
-      const line = tail.slice(0, tail.indexOf('\n'));
-      const exitCode = Number(line.split(':').pop() ?? 1);
-      const output = this.buffer.slice(0, idx).replace(/\n$/, '');
-      this.buffer = tail.slice(tail.indexOf('\n') + 1);
-      const resolve = this.pending;
-      this.pending = undefined;
-      resolve?.({ output, exitCode });
-    };
+    this.child.stdout.on('data', this.onData);
+    this.child.stderr.on('data', this.onData);
 
-    this.child.stdout.on('data', onData);
-    this.child.stderr.on('data', onData);
+    // 握手探活：投一条 `true`，等它的分帧标记回来。
+    // 收到标记说明 shell 已经在沙箱内跑起来、可以接受命令了。
+    // 比"固定 sleep 一段时间"可靠得多 —— bwrap 从 clone 到 mount 完成
+    // 到底要多久并无保证，机器慢时固定 sleep 会把第一条真命令误判为超时。
+    await this.send('true', 5_000);
   }
 
-  async send(command: string, timeoutMs = SANDBOX_DEFAULTS.timeoutMs): Promise<{ output: string; exitCode: number }> {
+  /**
+   * 输出解析器：把字节流按 END_MARK 切成「一条命令一份输出」。
+   *
+   * 三步走：拼接缓冲 → 只在能定位到完整标记行时才出结果 → 消费掉已处理部分。
+   * 任何一步图省事（比如"看到标记就直接切"）都会在标记被 chunk 边界切断时出错。
+   */
+  private onData = (chunk: Buffer): void => {
+    this.buffer += chunk.toString('utf8');
+
+    const idx = this.buffer.indexOf(END_MARK);
+    if (idx === -1) return;                    // 标记还没到，等下一个 chunk
+
+    // 标记行以换行结尾。换行还没到 = 这一行被截断了，继续等，
+    // 否则会把 `__MCL_END__:1` 的最后一个字符切掉，退出码解析成错的值。
+    const lineEnd = this.buffer.indexOf('\n', idx);
+    if (lineEnd === -1) return;
+
+    const marker = this.buffer.slice(idx, lineEnd);          // 形如 "__MCL_END__:0"
+    const exitCode = Number(marker.split(':').pop() ?? 1);   // 冒号后的数字即 $?
+
+    // 标记之前的内容就是本条命令的输出。
+    // 脚本在标记前故意打了一个换行做分隔，这里去掉它。
+    const output = this.buffer.slice(0, idx).replace(/\n$/, '');
+
+    // 已消费的部分从缓冲中切掉，避免下一条命令读到上一条的残留
+    this.buffer = this.buffer.slice(lineEnd + 1);
+
+    const resolve = this.pending;
+    this.pending = undefined;
+    resolve?.({ output, exitCode });
+  };
+
+  /**
+   * 投递一条命令并等待结果。
+   *
+   * 串行模型：同一时刻只允许一条命令在飞。这与沙箱内 shell 的行为一致
+   * （它按行读、按序执行），也顺带避免了两条命令的输出互相穿插。
+   */
+  async send(
+    command: string,
+    timeoutMs = SANDBOX_DEFAULTS.timeoutMs,
+  ): Promise<{ output: string; exitCode: number }> {
     if (!this.child) throw new Error('persistent 沙箱未启动，请先调用 open()');
-    return new Promise((resolve, reject) => {
+    if (this.dirty) throw new Error('persistent 沙箱已脏（上条命令超时），请 close() 后重建');
+    if (this.pending) throw new Error('上一条命令尚未返回，persistent 模式不支持并发');
+
+    return new Promise<{ output: string; exitCode: number }>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending = undefined;
+        // 只能放弃"等待"，没法让沙箱里那条命令停下 —— 所以标记为脏，
+        // 由上层 close() 重建。否则它迟到的输出会污染下一条命令的结果。
+        this.dirty = true;
         reject(new Error(`Command timed out after ${timeoutMs}ms: ${command}`));
       }, timeoutMs);
 
@@ -1146,42 +1438,96 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
         clearTimeout(timer);
         resolve(r);
       };
+
+      // 把命令压成单行写入：沙箱内脚本是「按行读取」，命令里不能出现换行。
+      // 代价是 heredoc 与多行脚本在本模式下不可用（见下方限制表）。
       this.child!.stdin.write(command.replace(/\n/g, ' ') + '\n');
     });
   }
 
+  /**
+   * 关门：终止常驻沙箱。
+   *
+   * 用 SIGKILL 而非 SIGTERM：常驻 shell 可能正卡在一条长命令上，
+   * 必须无条件收走。沙箱内的整棵进程树会由 `--die-with-parent`
+   * （PR_SET_PDEATHSIG）连带清理，不会留下孤儿进程。
+   */
   async close(): Promise<void> {
-    this.child?.kill('SIGKILL');
+    if (!this.child) return;
+    this.child.kill('SIGKILL');
     this.child = undefined;
     this.buffer = '';
+    this.pending = undefined;
+    this.dirty = false;
   }
 }
 ```
 
-> `open()` 复用父类的 `buildArgv`，挂载与隔离参数与 `command` 模式完全一致，仅把命令替换为常驻脚本。`SCRIPT` 用字符串拼接而非模板字符串，避免 `${...}` 被 TypeScript 插值。
+> `open()` 复用父类的 `buildArgv()`，挂载与隔离参数与 `command` 模式完全一致；需将父类的 `buildArgv()` 与 `wrapWithLimits()` 放宽为 `protected`。
 
-`ToolExecutor` 在 `persistent` 模式下的接线方式：
+#### 执行逻辑（通俗版）
+
+把整段代码读成"**订一间长期包厢**"就通了：
+
+| 步骤 | 代码 | 大白话 |
+|------|------|--------|
+| **开门** | `open()` | 用和 `command` 模式一模一样的装修标准（挂载/断网/丢权限）开一间房，但房里不放"一条命令"，而是放一个**服务员**（`SCRIPT`）。服务员进去后就站在那儿等着，不退出。 |
+| **点名** | `send('true')` | 开门后先喊一句"在吗"。听到应答（标记回来）才确认服务员到岗 —— 比蒙眼等几秒钟靠谱。 |
+| **点菜** | `send(cmd)` | 把命令写成一行，从 `stdin` 递进去。服务员 `read` 到一行就 `eval` 执行。 |
+| **上菜** | `onData()` | 服务员把输出和"这道菜做完了，退出码是 0"一起喊出来。宿主侧听到标记，就把标记之前的那段输出剪下来，交给这条命令。 |
+| **收桌** | `buffer` 切片 | 剪走的部分立刻从缓冲里删掉，免得下一道菜串味。 |
+| **关门** | `close()` | 直接 `SIGKILL`。房里所有进程靠 `--die-with-parent` 一起被内核收走。 |
+
+为什么"服务员不退出"这件事如此关键？
+
+> 因为**命名空间是绑在进程上的**。进程一退出，内核立刻销毁它所在的 PID / 网络 / 挂载视图。`command` 模式每条命令都新起一个进程、执行完就死，所以视图跟着消失、`cd` 和 `export` 全没了。`persistent` 模式让 shell 一直活着，视图就一直活着 —— `cd`、环境变量、后台服务自然都还在。
+
+#### 五个必须知道的限制
+
+| 限制 | 原因 | 应对 |
+|------|------|------|
+| **多行命令不可用** | `send()` 会把 `\n` 压成空格，因为对端是"按行读" | 用 `&&` 串成单行；heredoc 场景退回 `command` 模式 |
+| **超时后会话作废** | 放弃等待不等于命令停止，迟到输出会污染下一条 | 已用 `dirty` 标记，上层须 `close()` 后重新 `open()` |
+| **同一时刻只能一条命令** | `pending` 只挂一个回调 | `send()` 已显式拒绝并发（抛错而非排队） |
+| **输出不能超过 `maxBuffer`** | 输出洪泛会撑爆宿主内存 | 与 `command` 模式一样受 `maxOutputBytes` 约束，超限 `truncated = true` |
+| **隔离强度与 `command` 模式相同** | 两者共用 `buildArgv()` | 差别只在"状态是否保留"，不在"边界宽窄" —— 但污染会累积（一条命令留下的后门脚本会影响后续命令） |
+
+#### `ToolExecutor` 的接线
 
 ```ts
-// beginScope 时
+// beginScope 时：persistent 模式先把沙箱开起来
 if (this.settings.mode === 'persistent') {
-  await (this.sandbox as BubblewrapPersistentSandbox).open({
+  this.persistent = new BubblewrapPersistentSandbox();
+  await this.persistent.open({
     hostWorkspace: this.scope.workspace,
     network: this.settings.allowNet,
     env: this.buildSafeEnv(),
   });
 }
 
-// executeBash 时
+// executeBash 时：走 send()，并把结果包装成与 command 模式一致的 SandboxResult
 if (this.persistent) {
-  const { output, exitCode } = await this.persistent.send(command, this.options.timeoutMs);
-  return this.formatResult('Command', command, {
-    exitCode, stdout: output, stderr: '', timedOut: false, truncated: false, backend: 'bwrap-persistent',
-  });
+  try {
+    const { output, exitCode } = await this.persistent.send(command, this.options.timeoutMs);
+    return this.formatResult('Command', command, {
+      exitCode,
+      stdout: output,
+      stderr: '',
+      timedOut: false,
+      truncated: false,
+      backend: this.persistent.name,
+    });
+  } catch (err) {
+    // 超时后沙箱已脏，本任务后续命令不应再复用它
+    await this.persistent.close();
+    this.persistent = undefined;
+    throw err;
+  }
 }
 
-// endScope 时
+// endScope 时：无论成败都关门
 await this.persistent?.close();
+this.persistent = undefined;
 ```
 
 ### 9.7 新增：`src/sandbox/index.ts`
@@ -2142,6 +2488,7 @@ miniclaw execute --sandbox bwrap "python3 -c 'print(sum(range(10)))'"
 
 ### 16.3 相关文档
 
+- [`sandbox-code-walkthrough.md`](./sandbox-code-walkthrough.md) — 本设计的代码导读（通俗版，逐段对照）
 - [`architecture-design.md`](./architecture-design.md) — 整体架构
 - [`design-analysis.md`](./design-analysis.md) — 设计分析
 - [`phase-7-design.md`](./phase-7-design.md) — 学习系统设计
