@@ -50,6 +50,10 @@ function defineTaskRunner(command: Command): void {
     .option('-p, --provider <provider>', 'LLM provider (deepseek, ...)', getDefaultProvider())
     .option('-k, --llm-api-key <key>', 'API key for the LLM provider')
     .option('-b, --llm-base-url <url>', 'Base URL for OpenAI-compatible APIs')
+    .option('--sandbox <type>', 'Sandbox backend: auto|bwrap|docker|direct', 'auto')
+    .option('--sandbox-mode <mode>', 'Execution mode: command|persistent', 'command')
+    .option('--sandbox-root <dir>', 'Root directory for conversation workspaces')
+    .option('--sandbox-allow-net', 'Allow network access inside the sandbox', false)
     .action(async (task: string, options: any) => {
       try {
         const llmApiKey = options.llmApiKey || process.env.LLM_API_KEY;
@@ -62,6 +66,10 @@ function defineTaskRunner(command: Command): void {
           provider: options.provider,
           apiKey: llmApiKey,
           baseURL: options.llmBaseUrl,
+          sandboxType: options.sandbox,
+          sandboxMode: options.sandboxMode,
+          sandboxRoot: options.sandboxRoot,
+          sandboxAllowNet: options.sandboxAllowNet,
         });
 
         // 'cli-user' is the documented default user id for CLI usage (see schema.ts)
@@ -143,6 +151,10 @@ program
   .option('--provider <provider>', 'Default LLM provider', getDefaultProvider())
   .option('--llm-api-key <key>', 'Default LLM API key')
   .option('-b, --llm-base-url <url>', 'Base URL for OpenAI-compatible APIs')
+  .option('--sandbox <type>', 'Sandbox backend: auto|bwrap|docker|direct', 'auto')
+  .option('--sandbox-mode <mode>', 'Execution mode: command|persistent', 'command')
+  .option('--sandbox-root <dir>', 'Root directory for conversation workspaces')
+  .option('--sandbox-allow-net', 'Allow network access inside the sandbox', false)
   .action(async (options: any) => {
     const apiKey = options.apiKey || process.env.MINICLAW_API_KEY;
     if (!apiKey) {
@@ -165,6 +177,10 @@ program
       provider: options.provider,
       llmApiKey: llmApiKey,
       llmBaseURL: options.llmBaseUrl,
+      sandbox: options.sandbox,
+      sandboxMode: options.sandboxMode,
+      sandboxRoot: options.sandboxRoot,
+      sandboxAllowNet: options.sandboxAllowNet,
     });
   });
 

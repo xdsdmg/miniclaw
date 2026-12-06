@@ -165,11 +165,10 @@ graph LR
     RESOLVER --> BW["BubblewrapSandbox"]
     RESOLVER --> DK["DockerSandbox"]
     RESOLVER --> DR["DirectSandbox"]
-    TE -->|"bash / python"| SB["Sandbox 接口"]
+    TE -->|"bash / python / file_* / glob / grep"| SB["Sandbox 接口"]
     SB --> BW
     SB --> DK
     SB --> DR
-    TE -->|"file_* / glob / grep"| HOST["宿主文件系统<br/>（本期不变）"]
     TE -->|"web_*"| NET["宿主网络<br/>（本期不变）"]
 ```
 
@@ -382,6 +381,7 @@ prlimit --as=536870912 --nproc=64 --cpu=30 -- \
 | `--as` | 虚拟地址空间上限 | 近似内存限制，非精确 RSS |
 | `--nproc` | 进程/线程数上限 | 防 fork 炸弹 |
 | `--cpu` | CPU 时间秒数 | 与 timeout 双保险 |
+| `--fsize` | 单文件大小上限 | 防单文件写满磁盘（非总配额） |
 
 ### 7.4 内存预算（2C2G）
 
@@ -403,6 +403,43 @@ prlimit --as=536870912 --nproc=64 --cpu=30 -- \
 | 单任务 `MemoryMax` | 无 | 512MB（并发 2 时降到 256MB） | 按并发反比调整 |
 | 单任务 `CPUQuota` | 无 | 100%（1 核） | 留 1 核给 Node 与系统 |
 
+### 7.6 磁盘限制（workspace 配额）
+
+bwrap 的命名空间隔离**不限制磁盘用量**：`/workspace` 绑定的是宿主真实目录，一条
+`dd if=/dev/zero of=/workspace/big bs=1M count=10G` 就能写满整块盘。分两层缓解：
+
+| 层 | 机制 | 覆盖 | 缺口 |
+|----|------|------|------|
+| 单文件硬上限 | `prlimit --fsize`（RLIMIT_FSIZE） | 单个文件最大体积 | 不限制文件数量，多文件仍可堆满 |
+| workspace 软配额 | 应用层 `du` 检查 `maxWorkspaceBytes` | 整个 workspace 总量 | 检查间隙内（命令执行中）仍可超限 |
+
+**单文件硬上限**已内建于 `wrapWithLimits()`（见 7.3 的 `--fsize`），是内核级硬约束，
+command / persistent 两种模式都生效。
+
+**workspace 软配额**是应用层兜底，在「写操作之后 / 作用域结束时」各查一次：
+
+```ts
+// best-effort：统计 workspace 总字节，超限抛错中止任务
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+const execFileAsync = promisify(execFile);
+
+async function assertWorkspaceQuota(workspace: string, maxBytes: number): Promise<void> {
+  const { stdout } = await execFileAsync('du', ['-sb', workspace]);
+  const bytes = Number(stdout.split(/\s/)[0]);
+  if (bytes > maxBytes) {
+    throw new Error(`workspace 超出磁盘配额：${bytes} > ${maxBytes} bytes`);
+  }
+}
+```
+
+`du -sb` 每次都要遍历目录树，有开销；建议只在「file_write 之后」与 `endScope` 前各查一次，
+而不是每条命令都查。
+
+> **诚实边界**：以上都不是真正的硬配额——命令执行过程中仍可能在两次检查之间写满磁盘。
+> 要硬配额只能上 XFS/btrfs 的 project quota，或把 `/workspace` 换成带 `size=` 的 tmpfs
+> （但 tmpfs 失去跨命令持久化）。二者都超出本期范围，列入 P4 之后。
+
 ---
 
 ## 8. 与现有代码集成
@@ -417,7 +454,7 @@ prlimit --as=536870912 --nproc=64 --cpu=30 -- \
 | `src/sandbox/docker.ts` | 新增 | Docker 后端（可选，P1 之后） |
 | `src/sandbox/direct.ts` | 新增 | 现状逻辑迁移 + 黑名单 |
 | `src/sandbox/index.ts` | 新增 | `resolveSandbox()` 选择器 |
-| `src/tools.ts` | 修改 | 注入 `Sandbox`；新增 `beginScope`/`endScope`；`executeBash`/`executePython` 改走沙箱 |
+| `src/tools.ts` | 修改 | 注入 `Sandbox`；新增 `beginScope`/`endScope`；执行/文件/搜索工具全部走沙箱 |
 | `src/agent.ts` | 修改 | `AgentConfig` 增加 `sandbox` / `sandboxType`；构造时解析并注入 |
 | `src/cli.ts` | 修改 | 增加 `--sandbox <type>` 与 `--sandbox-mode <mode>`；调整 `server` 的 `-c` 默认值 |
 | `src/server.ts` | 修改 | `ServerConfig` 增加 `sandboxType` / `sandboxMode`；调整 `maxConcurrent` 默认值 |
@@ -441,10 +478,10 @@ constructor(config: AgentConfig) {
 
 ```ts
 // src/tools.ts（改造后）
-async executeBash(command: string): Promise<string> {
+async executeBash(command: string, ctx: ToolExecutionContext): Promise<string> {
   const result = await this.sandbox.run({
     command,
-    hostWorkspace: this.scope.workspace,   // 由 beginScope(conversationId) 建立
+    hostWorkspace: ctx.workspace,   // 由 beginScope(conversationId) 返回，随每次调用传入
     network: false,
     timeoutMs: 30_000,
     maxOutputBytes: 10 * 1024 * 1024,
@@ -530,11 +567,13 @@ const execContext = {
   conversationId: beforeExecuteContext.conversationId,
 };
 
-this.toolExecutor.beginScope(execContext.conversationId!);
+// beginScope 返回 per-task 作用域（workspace + 可选 persistent 沙箱），
+// 挂到 execContext.scope，而不是存进共享单例 —— 这是并发安全的关键。
+execContext.scope = await this.toolExecutor.beginScope(execContext.conversationId!);
 try {
   return await this.runLoop(task, onProgress, execContext, ctx);
 } finally {
-  await this.toolExecutor.endScope();
+  await this.toolExecutor.endScope(execContext.scope);
 }
 ```
 
@@ -621,7 +660,7 @@ graph TB
 | `src/sandbox/direct.ts` | 新增 | ~70 | 迁移现有执行逻辑，保留黑名单 |
 | `src/sandbox/bubblewrap.ts` | 新增 | ~150 | 核心后端，含 prlimit 包装 |
 | `src/sandbox/index.ts` | 新增 | ~70 | 环境变量装配与后端选择 |
-| `src/tools.ts` | 修改 | ~80 行变更 | 构造注入、`beginScope`/`endScope`、两个执行方法重写 |
+| `src/tools.ts` | 修改 | ~120 行变更 | 构造注入、`beginScope`/`endScope`、执行与文件/搜索工具沙箱化 |
 | `src/agent.ts` | 修改 | ~30 行变更 | 配置字段、构造注入、生命周期挂载 |
 | `src/cli.ts` | 修改 | ~15 行变更 | 4 个新选项透传 |
 | `src/server.ts` | 修改 | ~15 行变更 | `ServerConfig` 扩展 + `/health` 暴露后端 |
@@ -665,7 +704,7 @@ export interface SandboxRunOptions {
   /** 必填。要执行的 shell 命令字符串，直接传给沙箱内的 shell。 */
   command: string;
   /**
-   * 宿主侧 workspace 的绝对路径（由 SandboxScope.workspace 提供，如
+   * 宿主侧 workspace 的绝对路径（由 SandboxScope.begin(conversationId) 返回，如
    * /root/.miniclaw/<conversationId>/workspace）。
    * 后端会将该宿主目录绑定挂载到沙箱内的 guestWorkdir（/workspace），
    * 命令在沙箱内以 /workspace 为工作目录执行。
@@ -701,6 +740,12 @@ export interface SandboxRunOptions {
   cpuQuotaPercent?: number;
   /** 最大进程数，默认 64。映射为 prlimit --nproc / docker --pids-limit，防 fork 炸弹。 */
   maxProcesses?: number;
+  /**
+   * 单文件大小上限（字节），默认 512MB。映射为 prlimit --fsize（RLIMIT_FSIZE），
+   * 防 `dd if=/dev/zero of=/workspace/big` 这类单文件塞满磁盘。
+   * 注意它限制的是「单个文件」，不是 workspace 总磁盘配额（见 7.6）。
+   */
+  maxFileBytes?: number;
 }
 
 /**
@@ -757,6 +802,8 @@ export const SANDBOX_DEFAULTS = {
   cpuQuotaPercent: 100,
   /** 默认最大进程数 64，对应 prlimit --nproc=64。 */
   maxProcesses: 64,
+  /** 默认单文件大小上限 512MB，对应 prlimit --fsize=536870912。 */
+  maxFileBytes: 512 * 1024 * 1024,
   /**
    * 沙箱内统一工作目录（固定值）。宿主的 conversation workspace 被挂载到该路径，
    * 沙箱内命令始终在此执行，与 hostWorkspace 字段无关。
@@ -769,12 +816,12 @@ export const SANDBOX_DEFAULTS = {
 
 | 维度 | 类型 | 说明 |
 |------|------|------|
-| 输入侧 | `SandboxRunOptions` | 9 个可选项 + `command` 必填项 |
+| 输入侧 | `SandboxRunOptions` | 10 个可选项 + `command` 必填项 |
 | 输出侧 | `SandboxResult` | 6 个字段，含 `timedOut` / `truncated` / `backend` 三个诊断字段 |
 | 能力侧 | `Sandbox` | `name` / `isAvailable` / `run` / `dispose?` 四个成员 |
 | 选择侧 | `SandboxType` | 4 种后端（auto / bwrap / docker / direct） |
 | 生命周期侧 | `SandboxMode` | 2 种模式（command / persistent） |
-| 兜底侧 | `SANDBOX_DEFAULTS` | 6 个默认值（timeout / 输出 / 内存 / CPU / 进程数 / guestWorkdir） |
+| 兜底侧 | `SANDBOX_DEFAULTS` | 7 个默认值（timeout / 输出 / 内存 / CPU / 进程数 / 单文件 / guestWorkdir） |
 
 三组类型共同构成第 5 章沙箱抽象层的“契约”：
 
@@ -803,49 +850,54 @@ export interface ScopeConfig {
  * 每个 conversation 独占一个 workspace 目录：
  *   <root>/<conversationId>/workspace
  * namespace 每次命令重建，但该目录在同一任务内持续存在。
+ *
+ * **并发安全设计：本类是无状态的。**
+ * 不再保存 conversationId / dir 字段，所有操作显式传参。
+ * 原因：ToolExecutor 是 server 级共享单例，多个并发任务会交错调用 begin/end；
+ * 若把 workspace 存进实例字段，A 的 begin 会被 B 覆盖，A 随后的命令就落到 B 的
+ * workspace —— 跨 conversation 串扰。所以 begin() 只返回路径，由调用方挂到
+ * per-task 上下文（execContext.scope.workspace），执行命令时再显式传入。
  */
 export class SandboxScope {
-  private conversationId?: string;
-  private dir?: string;
-
   constructor(private readonly config: ScopeConfig) {}
 
-  /** 任务开始时调用 */
-  begin(conversationId: string): void {
-    // 防止 conversationId 携带路径分隔符
-    const safe = conversationId.replace(/[^a-zA-Z0-9_.-]/g, '_');
-    this.conversationId = safe;
-    this.dir = path.join(this.config.root, safe);
-    fs.mkdirSync(path.join(this.dir, 'workspace'), { recursive: true, mode: 0o700 });
+  /** 将 conversationId 清洗为安全目录名，防止携带路径分隔符等 */
+  private idToDir(conversationId: string): string {
+    return conversationId.replace(/[^a-zA-Z0-9_.-]/g, '_');
   }
 
-  /** 宿主侧 workspace 绝对路径；未初始化时抛错 */
-  get workspace(): string {
-    if (!this.dir) throw new Error('SandboxScope 未初始化：请先调用 begin(conversationId)');
-    return path.join(this.dir, 'workspace');
+  /**
+   * 建立 workspace 目录，返回宿主侧绝对路径（…/<conversationId>/workspace）。
+   * 不保存任何状态，返回值由调用方持有。
+   */
+  begin(conversationId: string): string {
+    const dir = path.join(this.config.root, this.idToDir(conversationId));
+    const workspace = path.join(dir, 'workspace');
+    fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
+    return workspace;
   }
 
-  /** 将相对路径解析到 workspace 内，越界则抛错 */
-  resolveInside(relativePath: string): string {
-    const abs = path.resolve(this.workspace, relativePath);
-    const rel = path.relative(this.workspace, abs);
+  /**
+   * 将相对路径解析到 workspace 内，越界则抛错。
+   * base 必须是 begin() 返回的 workspace 路径（宿主侧），不是 <root>/<id>。
+   */
+  resolveInside(base: string, relativePath: string): string {
+    const abs = path.resolve(base, relativePath);
+    const rel = path.relative(base, abs);
     if (rel.startsWith('..') || path.isAbsolute(rel)) {
       throw new Error(`路径越界，超出 sandbox workspace：${relativePath}`);
     }
     return abs;
   }
 
-  /** 任务结束时调用 */
-  end(): void {
-    if (this.dir && !this.config.keepWorkspace) {
-      fs.rmSync(this.dir, { recursive: true, force: true });
-    }
-    this.dir = undefined;
-    this.conversationId = undefined;
-  }
-
-  get currentConversation(): string | undefined {
-    return this.conversationId;
+  /**
+   * 清理指定 conversation 的整个目录（含 workspace）。
+   * keepWorkspace=true 时跳过。
+   */
+  end(conversationId: string): void {
+    if (this.config.keepWorkspace) return;
+    const dir = path.join(this.config.root, this.idToDir(conversationId));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 ```
@@ -898,8 +950,13 @@ export class DirectSandbox implements Sandbox {
         timeout: timeoutMs,
         maxBuffer,
         cwd: opts.hostWorkspace,
-        // direct 模式保留宿主环境，仅叠加显式传入的变量
-        env: { ...process.env, ...opts.env },
+        // 替换语义（与 BubblewrapSandbox 一致）：环境变量完全由此处决定，
+        // 默认不继承 process.env，宿主密钥（LLM_API_KEY 等）不会进入子进程。
+        // 必须显式给出 PATH，否则连 `ls` 都可能因找不到命令而失败。
+        env: {
+          PATH: opts.env?.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+          ...opts.env,
+        },
       });
       return { exitCode: 0, stdout, stderr, timedOut: false, truncated: false, backend: this.name };
     } catch (error: any) {
@@ -1192,6 +1249,11 @@ export class BubblewrapSandbox implements Sandbox {
     //   而延迟触发，内核仍会在 CPU 时间耗尽时终止进程。
     limits.push(`--cpu=${Math.max(1, Math.ceil(timeoutMs / 1000))}`);
 
+    // RLIMIT_FSIZE：单文件大小上限，防单文件写满磁盘。
+    //   注意它不是「总磁盘配额」——多文件仍可堆满 workspace，总配额见 7.6 的软配额。
+    const maxFile = opts.maxFileBytes ?? SANDBOX_DEFAULTS.maxFileBytes;
+    if (maxFile > 0) limits.push(`--fsize=${maxFile}`);
+
     return { file: 'prlimit', args: [...limits, '--', file, ...args] };
   }
 
@@ -1297,10 +1359,17 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
   private buffer = '';
 
   /**
+   * 单条命令输出上限（字节）。与 command 模式的 maxBuffer 语义一致：
+   * 缓冲超过该值仍等不到完整标记行，说明输出失控，截断并判脏。
+   * open() 时由 opts.maxOutputBytes 设定。
+   */
+  private maxOutputBytes = SANDBOX_DEFAULTS.maxOutputBytes;
+
+  /**
    * 当前等待结果的那条命令的回调。
    * 同一时刻最多挂一个 —— 命令是串行执行的，这也顺便构成了并发保护。
    */
-  private pending?: (r: { output: string; exitCode: number }) => void;
+  private pending?: (r: { output: string; exitCode: number; truncated: boolean }) => void;
 
   /**
    * 会话是否已经"脏"了。
@@ -1345,6 +1414,8 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
     const hostWorkdir = opts.hostWorkspace ?? process.cwd();
     fs.mkdirSync(hostWorkdir, { recursive: true, mode: 0o700 });
 
+    this.maxOutputBytes = opts.maxOutputBytes ?? SANDBOX_DEFAULTS.maxOutputBytes;
+
     const argv = this.buildArgv(
       { ...opts, command: BubblewrapPersistentSandbox.SCRIPT },
       hostWorkdir,
@@ -1386,7 +1457,19 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
    * 任何一步图省事（比如"看到标记就直接切"）都会在标记被 chunk 边界切断时出错。
    */
   private onData = (chunk: Buffer): void => {
+    if (this.dirty) return;                    // 已判死，丢弃迟到输出
+
     this.buffer += chunk.toString('utf8');
+
+    // 输出洪泛保护：缓冲超过上限仍等不到完整标记行 = 本条命令输出失控。
+    // 此时分帧协议已被打乱，无法可靠重同步，截断并判脏（要求 close 重建）。
+    if (this.buffer.length > this.maxOutputBytes) {
+      const resolve = this.pending;
+      this.pending = undefined;
+      this.dirty = true;
+      resolve?.({ output: this.buffer.slice(0, this.maxOutputBytes), exitCode: 1, truncated: true });
+      return;
+    }
 
     const idx = this.buffer.indexOf(END_MARK);
     if (idx === -1) return;                    // 标记还没到，等下一个 chunk
@@ -1408,7 +1491,7 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
 
     const resolve = this.pending;
     this.pending = undefined;
-    resolve?.({ output, exitCode });
+    resolve?.({ output, exitCode, truncated: false });
   };
 
   /**
@@ -1420,12 +1503,12 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
   async send(
     command: string,
     timeoutMs = SANDBOX_DEFAULTS.timeoutMs,
-  ): Promise<{ output: string; exitCode: number }> {
-    if (!this.child) throw new Error('persistent 沙箱未启动，请先调用 open()');
-    if (this.dirty) throw new Error('persistent 沙箱已脏（上条命令超时），请 close() 后重建');
-    if (this.pending) throw new Error('上一条命令尚未返回，persistent 模式不支持并发');
+  ): Promise<{ output: string; exitCode: number; truncated: boolean }> {
+    if (!this.child) throw new Error('persistent sandbox not started, call open() first');
+    if (this.dirty) throw new Error('persistent sandbox is dirty (previous command timed out), close() and rebuild');
+    if (this.pending) throw new Error('previous command has not returned yet; persistent mode does not support concurrency');
 
-    return new Promise<{ output: string; exitCode: number }>((resolve, reject) => {
+    return new Promise<{ output: string; exitCode: number; truncated: boolean }>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending = undefined;
         // 只能放弃"等待"，没法让沙箱里那条命令停下 —— 所以标记为脏，
@@ -1489,46 +1572,14 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
 | **多行命令不可用** | `send()` 会把 `\n` 压成空格，因为对端是"按行读" | 用 `&&` 串成单行；heredoc 场景退回 `command` 模式 |
 | **超时后会话作废** | 放弃等待不等于命令停止，迟到输出会污染下一条 | 已用 `dirty` 标记，上层须 `close()` 后重新 `open()` |
 | **同一时刻只能一条命令** | `pending` 只挂一个回调 | `send()` 已显式拒绝并发（抛错而非排队） |
-| **输出不能超过 `maxBuffer`** | 输出洪泛会撑爆宿主内存 | 与 `command` 模式一样受 `maxOutputBytes` 约束，超限 `truncated = true` |
+| **输出不能超过 `maxOutputBytes`** | 输出洪泛会撑爆宿主内存 | 缓冲超限即截断并判脏（`truncated = true`），需 `close()` 后重建 |
 | **隔离强度与 `command` 模式相同** | 两者共用 `buildArgv()` | 差别只在"状态是否保留"，不在"边界宽窄" —— 但污染会累积（一条命令留下的后门脚本会影响后续命令） |
 
 #### `ToolExecutor` 的接线
 
-```ts
-// beginScope 时：persistent 模式先把沙箱开起来
-if (this.settings.mode === 'persistent') {
-  this.persistent = new BubblewrapPersistentSandbox();
-  await this.persistent.open({
-    hostWorkspace: this.scope.workspace,
-    network: this.settings.allowNet,
-    env: this.buildSafeEnv(),
-  });
-}
+> persistent 沙箱是「资源型状态」（进程句柄 + 分帧缓冲 + pending 回调），不能挂在共享的 `ToolExecutor` 字段上。正确的接线见 9.8 / 9.9：`beginScope` 建立 per-task 作用域并 open 常驻沙箱，把句柄放进 `ToolExecutionContext.persistent`，随 `execContext.scope` 每次调用透传，`endScope` 统一 `close()` 回收。这样每个并发任务各持一个独立沙箱，互不串扰。
 
-// executeBash 时：走 send()，并把结果包装成与 command 模式一致的 SandboxResult
-if (this.persistent) {
-  try {
-    const { output, exitCode } = await this.persistent.send(command, this.options.timeoutMs);
-    return this.formatResult('Command', command, {
-      exitCode,
-      stdout: output,
-      stderr: '',
-      timedOut: false,
-      truncated: false,
-      backend: this.persistent.name,
-    });
-  } catch (err) {
-    // 超时后沙箱已脏，本任务后续命令不应再复用它
-    await this.persistent.close();
-    this.persistent = undefined;
-    throw err;
-  }
-}
-
-// endScope 时：无论成败都关门
-await this.persistent?.close();
-this.persistent = undefined;
-```
+> 超时恢复语义不变：某条命令超时后，该 per-task 沙箱 `dirty` 置位，后续 `send()` 直接抛错；上层（Agent）据此放弃当前任务或 close 后重建该任务自己的 scope，不再影响其他并发任务。
 
 ### 9.7 新增：`src/sandbox/index.ts`
 
@@ -1615,15 +1666,16 @@ export { SandboxScope } from './scope';
 **导入与构造**
 
 ```diff
- import { exec } from 'child_process';
- import { promisify } from 'util';
+-import { exec } from 'child_process';
+-import { promisify } from 'util';
  import * as fs from 'fs';
- import * as os from 'os';
+-import * as os from 'os';
  import * as path from 'path';
-+import { Sandbox, SandboxResult, SANDBOX_DEFAULTS } from './sandbox/types';
++import { Sandbox, SandboxResult, SandboxMode, SANDBOX_DEFAULTS } from './sandbox/types';
 +import { SandboxScope } from './sandbox/scope';
++import { BubblewrapPersistentSandbox } from './sandbox/bubblewrap';
  
- const execAsync = promisify(exec);
+-const execAsync = promisify(exec);
 +
 +/** 沙箱延迟解析：Agent 构造函数是同步的，isAvailable() 是异步的 */
 +export type SandboxProvider = () => Promise<Sandbox>;
@@ -1634,6 +1686,23 @@ export { SandboxScope } from './scope';
 +  allowNet: boolean;
 +  timeoutMs: number;
 +  maxOutputBytes: number;
++  /** 执行模式：command（每命令新进程）/ persistent（每 conversation 常驻沙箱） */
++  mode: SandboxMode;
++}
++
++/**
++ * 工具执行的 per-task 作用域上下文：由 beginScope 建立、runLoop 每次 execute()
++ * 透传、endScope 回收。不落库到共享单例 —— 并发任务各持一份，杜绝跨
++ * conversation 串扰。persistent 沙箱作为「资源型状态」也一并挂在这里，而不是
++ * 挂在共享的 ToolExecutor 字段上。
++ */
++export interface ToolExecutionContext {
++  /** 当前 conversation 的 workspace 宿主侧绝对路径 */
++  workspace: string;
++  /** 用于 endScope 定位要清理的目录 */
++  conversationId: string;
++  /** persistent 模式下的常驻沙箱句柄；command 模式为 undefined */
++  persistent?: BubblewrapPersistentSandbox;
 +}
  
  export class ToolExecutor {
@@ -1650,14 +1719,31 @@ export { SandboxScope } from './scope';
 +    });
 +  }
 +
-+  /** 任务开始时由 Agent 调用，建立 conversation 级 workspace */
-+  beginScope(conversationId: string): void {
-+    this.scope.begin(conversationId);
++  /**
++   * 任务开始时由 Agent 调用，建立 per-task 作用域并返回上下文。
++   * 总是建立 workspace；persistent 模式额外 open 一个常驻沙箱。
++   * 只返回、不保存 —— 避免并发任务在共享单例上互相覆盖。
++   */
++  async beginScope(conversationId: string): Promise<ToolExecutionContext> {
++    const workspace = this.scope.begin(conversationId);
++    const ctx: ToolExecutionContext = { workspace, conversationId };
++
++    if (this.options.mode === 'persistent') {
++      const persistent = new BubblewrapPersistentSandbox();
++      await persistent.open({
++        hostWorkspace: workspace,
++        network: this.options.allowNet,
++        env: this.buildSafeEnv(),
++      });
++      ctx.persistent = persistent;
++    }
++    return ctx;
 +  }
 +
-+  /** 任务结束时由 Agent 调用，按配置清理 workspace */
-+  endScope(): void {
-+    this.scope.end();
++  /** 任务结束时由 Agent 调用：关常驻沙箱（若有）+ 清理 workspace */
++  async endScope(ctx: ToolExecutionContext): Promise<void> {
++    await ctx.persistent?.close();
++    this.scope.end(ctx.conversationId);
 +  }
 +
 +  private async sandboxInstance(): Promise<Sandbox> {
@@ -1666,12 +1752,70 @@ export { SandboxScope } from './scope';
 +    }
 +    return this.sandbox;
 +  }
++
++  /**
++   * 统一执行入口：persistent 走常驻沙箱的 send()，command 走 sandbox.run()，
++   * 两者都归一化为 SandboxResult 交给 formatResult。
++   */
++  private async runInSandbox(ctx: ToolExecutionContext, command: string): Promise<SandboxResult> {
++    if (ctx.persistent) {
++      const { output, exitCode, truncated } = await ctx.persistent.send(command, this.options.timeoutMs);
++      return {
++        exitCode,
++        stdout: output,
++        stderr: '',
++        timedOut: false,
++        truncated,
++        backend: ctx.persistent.name,
++      };
++    }
++
++    const sandbox = await this.sandboxInstance();
++    return sandbox.run({
++      command,
++      hostWorkspace: ctx.workspace,
++      network: this.options.allowNet,
++      timeoutMs: this.options.timeoutMs,
++      maxOutputBytes: this.options.maxOutputBytes,
++      env: this.buildSafeEnv(),
++    });
++  }
+```
+
+**`execute` 透传 per-task 上下文**
+
+`execute()` 增加第三个参数 `ctx`，所有工具原样透传；bash/python/file_*/glob/grep 全部走沙箱，web_* 本期仍在宿主执行。
+
+```diff
+-  async execute(toolName: string, args: Record<string, any>): Promise<string> {
++  async execute(toolName: string, args: Record<string, any>, ctx: ToolExecutionContext): Promise<string> {
+     switch (toolName) {
++      case 'file_read':
++        return this.executeFileRead(args.file_path, args.offset, args.limit, ctx);
++      case 'file_write':
++        return this.executeFileWrite(args.file_path, args.content, ctx);
++      case 'file_edit':
++        return this.executeFileEdit(args.file_path, args.old_string, args.new_string, ctx);
++      case 'glob':
++        return this.executeGlob(args.pattern, args.path, ctx);
++      case 'grep':
++        return this.executeGrep(args.pattern, args.path, args.include, ctx);
+       case 'bash':
+-        return this.executeBash(args.command);
++        return this.executeBash(args.command, ctx);
+       case 'python':
+-        return this.executePython(args.code);
++        return this.executePython(args.code, ctx);
+       // web_search / web_fetch 本期仍在宿主执行
+       ...
+     }
+   }
 ```
 
 **`executeBash` 重写**
 
 ```diff
-   async executeBash(command: string): Promise<string> {
+   async executeBash(command: string, ctx: ToolExecutionContext): Promise<string> {
 -    if (this.isDangerousCommand(command)) {
 -      throw new Error(`Potentially dangerous command blocked: ${command}`);
 -    }
@@ -1689,15 +1833,7 @@ export { SandboxScope } from './scope';
 -      }
 -      return `Error: ${error.message}`;
 -    }
-+    const sandbox = await this.sandboxInstance();
-+    const result = await sandbox.run({
-+      command,
-+      hostWorkspace: this.scope.workspace,
-+      network: this.options.allowNet,
-+      timeoutMs: this.options.timeoutMs,
-+      maxOutputBytes: this.options.maxOutputBytes,
-+      env: this.buildSafeEnv(),
-+    });
++    const result = await this.runInSandbox(ctx, command);
 +    return this.formatResult('Command', command, result);
    }
 ```
@@ -1705,7 +1841,7 @@ export { SandboxScope } from './scope';
 **`executePython` 重写**
 
 ```diff
-   async executePython(code: string): Promise<string> {
+   async executePython(code: string, ctx: ToolExecutionContext): Promise<string> {
 -    if (this.isDangerousPythonCode(code)) {
 -      throw new Error(`Potentially dangerous Python code blocked:\n${code}`);
 -    }
@@ -1737,26 +1873,129 @@ export { SandboxScope } from './scope';
 -      }
 -      return `Error: ${error.message}`;
 -    }
-+    const sandbox = await this.sandboxInstance();
 +    const fileName = `script_${Date.now()}_${Math.random().toString(36).slice(2, 9)}.py`;
-+    const hostPath = this.scope.resolveInside(fileName); // 越界即抛错
++    const hostPath = this.scope.resolveInside(ctx.workspace, fileName); // 越界即抛错
 +    fs.writeFileSync(hostPath, code, { mode: 0o600 });
 +
 +    try {
-+      const result = await sandbox.run({
-+        command: `python3 ${SANDBOX_DEFAULTS.guestWorkdir}/${fileName}`,
-+        hostWorkspace: this.scope.workspace,
-+        network: this.options.allowNet,
-+        timeoutMs: this.options.timeoutMs,
-+        maxOutputBytes: this.options.maxOutputBytes,
-+        env: this.buildSafeEnv(),
-+      });
++      const result = await this.runInSandbox(
++        ctx,
++        `python3 ${SANDBOX_DEFAULTS.guestWorkdir}/${fileName}`,
++      );
 +      return this.formatResult('Python script', code, result);
 +    } finally {
 +      fs.rmSync(hostPath, { force: true });
 +    }
    }
 ```
+
+**`file_*` / `glob` / `grep` 沙箱化**
+
+设计决策：**所有「会执行东西」的工具统一进沙箱**。file_* / glob / grep 不再用宿主 `fs` / `execAsync` 实现，而是各自翻译成一条沙箱命令，交给 `runInSandbox`。路径边界由沙箱挂载表兜底（`/etc`、`~/.ssh` 根本没挂进去），宿主侧只做「相对路径 → guest 路径」翻译与越界报错。
+
+四个小工具支撑翻译：
+
+```ts
+  /** 校验并返回 workspace 相对 posix 路径（如 'src/a.ts'）；越界抛错 */
+  private toRel(ctx: ToolExecutionContext, p: string): string {
+    const host = this.scope.resolveInside(ctx.workspace, p); // 越界即抛
+    const rel = path.relative(ctx.workspace, host) || '.';
+    return rel.split(path.sep).join('/');
+  }
+
+  /** workspace 相对路径 → 沙箱内绝对 guest 路径（/workspace/...） */
+  private toGuest(ctx: ToolExecutionContext, p: string): string {
+    return path.posix.join(SANDBOX_DEFAULTS.guestWorkdir, this.toRel(ctx, p));
+  }
+
+  /** 单引号包裹；内部单引号用 '"'"' 拼接法转义（等价 '\''，但不含反斜杠） */
+  private q(s: string): string {
+    return `'${s.replace(/'/g, `'"'"'`)}'`;
+  }
+
+  /** UTF-8 → base64：把任意内容压成无引号/换行/空格的安全 token */
+  private b64(s: string): string {
+    return Buffer.from(s, 'utf8').toString('base64');
+  }
+```
+
+> `q()` 与 `b64()` 的分工：**路径/模式这类短字符串用 `q()`；正文内容（file_write/file_edit）用 `b64()`**——内容可能含换行、引号、反斜杠，单引号转义会出错，base64 则天然不含任何 shell 特殊字符。
+
+五个工具各翻译成一条**单行**命令（单行是为了同时兼容 persistent 模式「按行读」的限制）：
+
+```ts
+  async executeFileRead(filePath: string, offset: number | undefined, limit: number | undefined, ctx: ToolExecutionContext): Promise<string> {
+    const guest = this.toGuest(ctx, filePath);
+    let cmd = `cat -n ${this.q(guest)}`;   // cat -n 的 6 列行号 + Tab 与原 Node 版一致
+    if (limit) {
+      const start = offset && offset > 0 ? offset : 1;
+      cmd += ` | sed -n ${this.q(`${start},${start + limit - 1}p`)}`;
+    }
+    const result = await this.runInSandbox(ctx, cmd);
+    if (result.exitCode !== 0) return `Error: File not found: ${filePath}`;
+    return result.stdout || '(empty file)';
+  }
+
+  async executeFileWrite(filePath: string, content: string, ctx: ToolExecutionContext): Promise<string> {
+    const guest = this.toGuest(ctx, filePath);
+    const cmd =
+      `mkdir -p ${this.q(path.posix.dirname(guest))} && ` +
+      `printf '%s' ${this.q(this.b64(content))} | base64 -d > ${this.q(guest)}`;
+    const result = await this.runInSandbox(ctx, cmd);
+    if (result.exitCode !== 0) return `Error: ${result.stderr || result.stdout || 'write failed'}`;
+    return `Successfully wrote ${content.split('\n').length} lines to ${filePath}`;
+  }
+
+  async executeFileEdit(filePath: string, oldString: string, newString: string, ctx: ToolExecutionContext): Promise<string> {
+    const guest = this.toGuest(ctx, filePath);
+    // 单行 python：读文件 → base64 解码 old/new → 计数 → 唯一性校验 → 替换 → 写回。
+    // (c==1) or sys.exit(...) 用短路求值实现「唯一才继续，否则带消息退出」。
+    const script = [
+      'import base64,pathlib,sys',
+      `p=pathlib.Path(${this.q(guest)})`,
+      't=p.read_text()',
+      `o=base64.b64decode(${this.q(this.b64(oldString))}).decode()`,
+      `n=base64.b64decode(${this.q(this.b64(newString))}).decode()`,
+      'c=t.count(o)',
+      `(c==1) or sys.exit('Error: The specified text was not found in the file.' if c==0 else 'Error: The specified text appears %d times in the file. Please provide more context to make it unique.'%c)`,
+      'p.write_text(t.replace(o,n,1))',
+      "print('Successfully edited (replaced 1 occurrence)')",
+    ].join(';');
+    const result = await this.runInSandbox(ctx, `python3 -c ${this.q(script)}`);
+    if (result.exitCode !== 0) return result.stderr || result.stdout || 'Error: edit failed';
+    return result.stdout.trim();
+  }
+
+  async executeGlob(pattern: string, searchPath: string | undefined, ctx: ToolExecutionContext): Promise<string> {
+    // 只允许 glob 元字符 + 常见文件名字符，拒绝空白/引号/分号等，保证可裸拼进 shell 展开
+    if (pattern !== pattern.replace(/[^a-zA-Z0-9_./*?{}-]/g, '')) {
+      throw new Error(`非法 glob 模式：${pattern}`);
+    }
+    const full = path.posix.join(this.toRel(ctx, searchPath || '.'), pattern);
+    const cmd = `cd ${this.q(SANDBOX_DEFAULTS.guestWorkdir)} && shopt -s globstar nullglob && for f in ${full}; do echo "$f"; done`;
+    const result = await this.runInSandbox(ctx, cmd);
+    if (result.exitCode !== 0) return `Error: ${result.stderr || result.stdout}`;
+    const out = result.stdout.trim();
+    return out || `No files found matching pattern: ${pattern}`;
+  }
+
+  async executeGrep(pattern: string, searchPath: string | undefined, include: string | undefined, ctx: ToolExecutionContext): Promise<string> {
+    const rel = this.toRel(ctx, searchPath || '.');
+    let cmd = `cd ${this.q(SANDBOX_DEFAULTS.guestWorkdir)} && grep -rn --color=never`;
+    if (include) cmd += ` --include=${this.q(include)}`;
+    cmd += ` ${this.q(pattern)} ${this.q(rel)}`;
+    const result = await this.runInSandbox(ctx, cmd);
+    if (result.exitCode === 1) return `No matches found for pattern: ${pattern}`;   // grep 约定：1 = 无匹配
+    if (result.exitCode !== 0) return `Error: ${result.stderr || result.stdout}`;
+    const lines = result.stdout.trim().split('\n');
+    if (lines.length > 100) return lines.slice(0, 100).join('\n') + `\n... (${lines.length - 100} more matches)`;
+    return lines.join('\n');
+  }
+```
+
+> 关键点：glob/grep 用 `cd /workspace` 后操作**相对路径**，输出里出现的是 `src/a.ts` 而不是 `/workspace/src/a.ts`，与 file_read/file_edit 的入参一致，LLM 拿到的路径可以直接回传。file_read/write/edit 的输出不含路径，直接给绝对 guest 路径更简单。
+
+> 行为变化：file_read 不再做 10MB 预检（由沙箱 `maxOutputBytes` 输出上限兜底）；glob 的 `**` 由 bash `globstar` 承担，`*`/`?`/`{}` 语义与原 Node 版一致，但 mtime 排序与 100 条截断这里从简；glob 暂不支持 `[]` 字符类。
 
 **结果归一化**
 
@@ -1785,9 +2024,9 @@ export { SandboxScope } from './scope';
 
 **删除的方法**
 
-`isDangerousCommand()` 与 `isDangerousPythonCode()` 从 `ToolExecutor` 移除，黑名单逻辑改由 `DirectSandbox` 承担。同时 `os` 导入不再需要。
+`isDangerousCommand()` 与 `isDangerousPythonCode()` 从 `ToolExecutor` 移除，黑名单逻辑改由 `DirectSandbox` 承担。宿主侧文件/搜索实现一并删除：`globSync()` / `globWalk()` / `matchGlobPart()` / `escapeGrepPattern()`，以及 `exec` / `promisify` / `os` 导入与 `execAsync`。
 
-> `grep` 工具仍直接使用 `execAsync`，本次不改动；`buildSafeEnv()` 保持 8.4 的实现。
+> `fs` 仍保留（仅 `executePython` 把脚本落盘到 workspace 时使用）；`path` 保留（`toRel` / `toGuest` / `dirname`）；`buildSafeEnv()` 保持 8.4 的实现。
 
 ### 9.9 修改：`src/agent.ts`
 
@@ -1842,21 +2081,39 @@ export { SandboxScope } from './scope';
 +        allowNet: settings.allowNet,
 +        timeoutMs: settings.timeoutMs,
 +        maxOutputBytes: settings.maxOutputBytes,
++        mode: settings.mode,
 +      },
 +    );
+```
+
+**`ExecutionContext` 增加 workspace 字段**
+
+```diff
+ interface ExecutionContext {
+   turnCount: number;
+   toolCallCount: number;
+   conversationId?: string;
++  /** per-task 沙箱作用域（workspace + 可选 persistent 句柄），由 beginScope 建立 */
++  scope?: ToolExecutionContext;
+ }
 ```
 
 **生命周期挂载**
 
 ```diff
++      // 提升到 try 外，供 finally 回收使用
++      let scopeCtx: ToolExecutionContext | undefined;
++
        const execContext: ExecutionContext = {
          turnCount: 0,
          toolCallCount: 0,
          conversationId: beforeExecuteContext.conversationId
        };
 +
-+      // 建立 conversation 级 workspace，供沙箱内 /workspace 使用
-+      this.toolExecutor.beginScope(execContext.conversationId ?? taskId);
++      // 建立 per-task 作用域（workspace + 可选 persistent 沙箱），
++      // 挂到 execContext.scope —— 绝不存进共享单例。
++      scopeCtx = await this.toolExecutor.beginScope(execContext.conversationId ?? taskId);
++      execContext.scope = scopeCtx;
  
        const ctx = this.createBaseContext();
 ```
@@ -1875,11 +2132,22 @@ export { SandboxScope } from './scope';
        });
        throw error;
 +    } finally {
-+      // 无论成功失败都清理 workspace（受 keepSandboxWorkspace 控制）
-+      this.toolExecutor.endScope();
++      // 无论成功失败都回收 scope：关常驻沙箱（若有）+ 清理 workspace（受 keepWorkspace 控制）
++      if (scopeCtx) await this.toolExecutor.endScope(scopeCtx);
      }
    }
 ```
+
+**工具调用透传**
+
+`runLoop` 里原来 `this.toolExecutor.execute(toolName, args)` 的地方，把 `execContext.scope` 作为 ctx 传入。
+
+```diff
+-            result = await this.toolExecutor.execute(toolName, args);
++            result = await this.toolExecutor.execute(toolName, args, executionContext.scope!);
+```
+
+> `scope!` 非空断言成立的前提：`executeTaskInternal` 在进入 `runLoop` 前已 `await beginScope` 并写入 `execContext.scope`；直接调用 `runLoop`（无外部 context）的路径不应触发 bash/python 工具，若触发需在入口补齐 beginScope。`ToolExecutionContext` 需从 `./tools` 随 `ToolExecutor` 一并导入（类型导入即可）。
 
 ### 9.10 修改：`src/cli.ts`
 
@@ -2017,23 +2285,37 @@ describe('SandboxScope', () => {
 
   it('为每个 conversation 建立独立的 workspace', () => {
     const scope = new SandboxScope({ root, keepWorkspace: false });
-    scope.begin('conv-a');
-    expect(scope.workspace).toBe(path.join(root, 'conv-a', 'workspace'));
-    expect(fs.existsSync(scope.workspace)).toBe(true);
-    scope.end();
+    const ws = scope.begin('conv-a');
+    expect(ws).toBe(path.join(root, 'conv-a', 'workspace'));
+    expect(fs.existsSync(ws)).toBe(true);
+    scope.end('conv-a');
     expect(fs.existsSync(path.join(root, 'conv-a'))).toBe(false);
   });
 
   it('拒绝越界路径', () => {
     const scope = new SandboxScope({ root, keepWorkspace: false });
-    scope.begin('conv-b');
-    expect(() => scope.resolveInside('../../etc/passwd')).toThrow(/路径越界/);
-    scope.end();
+    const ws = scope.begin('conv-b');
+    expect(() => scope.resolveInside(ws, '../../etc/passwd')).toThrow(/路径越界/);
+    scope.end('conv-b');
   });
 
-  it('未初始化时访问 workspace 抛错', () => {
+  it('无状态：并发 begin 不互相污染', () => {
     const scope = new SandboxScope({ root, keepWorkspace: false });
-    expect(() => scope.workspace).toThrow(/未初始化/);
+    const wsA = scope.begin('conv-a');
+    const wsB = scope.begin('conv-b');
+    // begin 只返回路径、不保存状态，因此 B 的建立不会改变 A 的返回值
+    expect(wsA).toBe(path.join(root, 'conv-a', 'workspace'));
+    expect(wsB).toBe(path.join(root, 'conv-b', 'workspace'));
+    scope.end('conv-a');
+    scope.end('conv-b');
+  });
+
+  it('keepWorkspace 时 end 不删除', () => {
+    const scope = new SandboxScope({ root, keepWorkspace: true });
+    const ws = scope.begin('conv-c');
+    scope.end('conv-c');
+    expect(fs.existsSync(ws)).toBe(true);
+    fs.rmSync(path.join(root, 'conv-c'), { recursive: true, force: true });
   });
 });
 ```
@@ -2324,7 +2606,8 @@ graph LR
 
 - **内核级逃逸**：namespace 隔离不等同虚拟化。极高威胁场景应使用 Firecracker / gVisor 或独立虚拟机。
 - **提示注入的语义操纵**：沙箱限制“能做什么”，不限制“模型想做什么”，仍需人工审核与工作流约束。
-- **`file_*` 工具的路径越界**：本期未纳入沙箱，属已知缺口。
+- **web 工具的网络边界**：`web_search` / `web_fetch` 本期仍在宿主执行、可直连外网，SSRF 与出网过滤尚未纳入。
+- **workspace 硬磁盘配额**：本期只提供 `RLIMIT_FSIZE` 单文件上限 + 软配额检查，不提供 XFS/btrfs project quota 或 tmpfs 硬配额。
 
 ---
 
@@ -2333,9 +2616,9 @@ graph LR
 ```mermaid
 graph LR
     P0["P0 地基<br/>Sandbox 接口<br/>DirectSandbox<br/>resolveSandbox"] --> P1["P1 核心隔离<br/>BubblewrapSandbox<br/>默认断网"]
-    P1 --> P2["P2 资源与清理<br/>cgroup / prlimit<br/>conversation workspace<br/>env 白名单"]
+    P1 --> P2["P2 资源与清理<br/>cgroup / prlimit<br/>conversation workspace<br/>env 白名单<br/>file_*/glob/grep 沙箱化"]
     P2 --> P3["P3 部署加固<br/>systemd 单元<br/>Caddy 反代<br/>maxConcurrent=1"]
-    P3 --> P4["P4 可选增强<br/>DockerSandbox<br/>file_* 路径沙箱<br/>网络白名单审批"]
+    P3 --> P4["P4 可选增强<br/>DockerSandbox<br/>网络白名单审批<br/>web SSRF 过滤"]
 ```
 
 ### 13.1 阶段交付物
@@ -2344,9 +2627,9 @@ graph LR
 |------|------|----------|
 | **P0** | `types.ts` / `direct.ts` / `index.ts`，`ToolExecutor` 注入改造 | 现有功能行为不变；测试全绿；`direct` 后端等价于改造前 |
 | **P1** | `bubblewrap.ts`，`bash`/`python` 走 bwrap，默认 `--unshare-net` | 沙箱内无法访问网络；无法读取 `/etc/passwd`；可正常执行 `ls`/`python3` |
-| **P2** | cgroup 或 prlimit 限制、conversation workspace、env 白名单 | 内存/进程数超限被终止；API Key 不出现在沙箱 env；任务结束目录被清理 |
+| **P2** | cgroup 或 prlimit 限制、conversation workspace、env 白名单、`file_*`/`glob`/`grep` 沙箱化 | 内存/进程数超限被终止；API Key 不出现在沙箱 env；任务结束目录被清理；文件/搜索工具仅能访问 workspace |
 | **P3** | systemd 单元、Caddy 配置、部署文档 | 远程 HTTPS 可调用；服务重启自愈；`maxConcurrent` 生效 |
-| **P4** | `DockerSandbox`、`file_*` 路径约束 | 可选后端可切换；`file_*` 拒绝越界路径 |
+| **P4** | `DockerSandbox`、web 出网白名单审批 | 可选后端可切换；web 工具经审批/过滤后出网 |
 
 ### 13.2 P0 最小可用骨架
 
@@ -2455,11 +2738,11 @@ miniclaw execute --sandbox bwrap "python3 -c 'print(sum(range(10)))'"
 
 | # | 问题 | 选项 | 建议 |
 |---|------|------|------|
-| 1 | 是否把 `file_*` 工具也纳入沙箱 | (a) 保持宿主 + 路径白名单 (b) 全量映射进沙箱 | 先 (a)，P4 再评估 |
+| 1 | 是否把 `file_*` 工具也纳入沙箱 | (a) 保持宿主 + 路径白名单 (b) 全量映射进沙箱 | 已定 (b)：file_*/glob/grep 全部沙箱化 |
 | 2 | 网络策略是否需要白名单 | (a) 全断网 (b) 按域名白名单放行 | 先 (a)，确有需求再加 |
 | 3 | `SystemPrompt` 是否提示“你在沙箱内” | (a) 提示 (b) 不提示 | 建议 (a)，可减少无效尝试 |
 | 4 | 沙箱内是否保留 `/tmp` 持久化 | (a) tmpfs（不持久） (b) 映射 hostWorkspace | 建议 (a) |
-| 5 | 后端选择在 server 多请求间是否共享 | (a) 全局单例 (b) 每请求 | 建议 (a) |
+| 5 | 后端选择在 server 多请求间是否共享 | (a) 全局单例 (b) 每请求 | command 后端可共享 (a)；persistent 按 per-task 作用域隔离 |
 | 6 | 是否在 P2 提供 `persistent` 执行模式 | (a) 仅 `command` (b) 两者都支持 | 建议 (b)，`command` 保持默认 |
 | 7 | conversation 结束后是否保留 workspace | (a) 一律清理 (b) 按 `KEEP_WORKSPACE` 保留 | 建议 (b)，默认清理 |
 

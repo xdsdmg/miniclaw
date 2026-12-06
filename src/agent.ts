@@ -18,7 +18,8 @@
  */
 
 import { LLMProvider } from './llm';
-import { ToolExecutor } from './tools';
+import { ToolExecutor, ToolExecutionContext } from './tools';
+import { loadSandboxSettings, resolveSandbox, Sandbox, SandboxType, SandboxMode } from './sandbox';
 import { tools } from './tools-schema';
 import {
   ChatMessage,
@@ -50,6 +51,20 @@ export interface AgentConfig {
   systemPrompt?: string;
   /** Feature-specific instructions */
   featurePrompts?: string[];
+
+  // Sandbox Configuration
+  /** 直接注入自定义沙箱，用于测试或高级用法 */
+  sandbox?: Sandbox;
+  /** 后端类型，默认 auto */
+  sandboxType?: SandboxType;
+  /** 执行模式，默认 command */
+  sandboxMode?: SandboxMode;
+  /** conversation workspace 根目录 */
+  sandboxRoot?: string;
+  /** 是否允许沙箱内联网，默认 false */
+  sandboxAllowNet?: boolean;
+  /** 任务结束后是否保留 workspace，默认 false */
+  keepSandboxWorkspace?: boolean;
 
   // Memory Configuration (optional, for backward compatibility)
   /** Enable memory system hooks (default: true) */
@@ -137,6 +152,8 @@ interface ExecutionContext {
   toolCallCount: number;
   /** Current conversation ID (set by MemoryHooks) */
   conversationId?: string;
+  /** per-task 沙箱作用域（workspace + 可选 persistent 句柄），由 beginScope 建立 */
+  scope?: ToolExecutionContext;
 }
 
 /**
@@ -177,7 +194,27 @@ export class Agent {
   constructor(config: AgentConfig) {
     this.config = config;
     this.llm = new LLMProvider(config);
-    this.toolExecutor = new ToolExecutor();
+
+    const settings = loadSandboxSettings({
+      type: config.sandboxType,
+      mode: config.sandboxMode,
+      root: config.sandboxRoot,
+      allowNet: config.sandboxAllowNet,
+      keepWorkspace: config.keepSandboxWorkspace,
+    });
+
+    this.toolExecutor = new ToolExecutor(
+      () => (config.sandbox ? Promise.resolve(config.sandbox) : resolveSandbox(settings)),
+      {
+        sandboxRoot: settings.root,
+        keepWorkspace: settings.keepWorkspace,
+        allowNet: settings.allowNet,
+        timeoutMs: settings.timeoutMs,
+        maxOutputBytes: settings.maxOutputBytes,
+        mode: settings.mode,
+      },
+    );
+
     this.systemPrompt = config.systemPrompt || DEFAULT_SYSTEM_PROMPT;
     this.featurePrompts = config.featurePrompts || [];
 
@@ -441,7 +478,7 @@ export class Agent {
           let success = true;
 
           try {
-            result = await this.toolExecutor.execute(toolName, args);
+            result = await this.toolExecutor.execute(toolName, args, executionContext.scope!);
             logger.debug(`Tool ${toolName} result`, result);
             onProgress?.({
               stage: 'tool_result',
@@ -545,6 +582,9 @@ export class Agent {
 
     logger.info(`Executing task:\n${task}`);
 
+    // 提升到 try 外，供 finally 回收使用
+    let scopeCtx: ToolExecutionContext | undefined;
+
     try {
       // ===== Hook: beforeExecute =====
       // Keep a reference to the context object so the conversationId started by
@@ -566,6 +606,11 @@ export class Agent {
         toolCallCount: 0,
         conversationId: beforeExecuteContext.conversationId
       };
+
+      // 建立 per-task 作用域（workspace + 可选 persistent 沙箱），
+      // 挂到 execContext.scope —— 绝不存进共享单例。
+      scopeCtx = await this.toolExecutor.beginScope(execContext.conversationId ?? taskId);
+      execContext.scope = scopeCtx;
 
       const ctx = this.createBaseContext();
 
@@ -626,6 +671,9 @@ export class Agent {
         logger.warn('[Agent] onError hook error:', err as Error);
       });
       throw error;
+    } finally {
+      // 无论成功失败都回收 scope：关常驻沙箱（若有）+ 清理 workspace（受 keepWorkspace 控制）
+      if (scopeCtx) await this.toolExecutor.endScope(scopeCtx);
     }
   }
 

@@ -38,6 +38,14 @@ export interface ServerConfig {
   llmApiKey: string;
   /** Default LLM base URL */
   llmBaseURL?: string;
+  /** Sandbox backend type */
+  sandbox?: string;
+  /** Sandbox execution mode */
+  sandboxMode?: string;
+  /** Sandbox workspace root directory */
+  sandboxRoot?: string;
+  /** Allow network access inside sandbox */
+  sandboxAllowNet?: boolean;
 }
 
 /**
@@ -110,6 +118,10 @@ export function createServer(config: ServerConfig) {
     apiKey: config.llmApiKey,
     baseURL: config.llmBaseURL,
     enableMemory: true,
+    sandboxType: config.sandbox as any,
+    sandboxMode: config.sandboxMode as any,
+    sandboxRoot: config.sandboxRoot,
+    sandboxAllowNet: config.sandboxAllowNet,
   });
 
   app.use(express.json());
@@ -166,6 +178,7 @@ export function createServer(config: ServerConfig) {
       running: status.running,
       queued: status.queued,
       maxConcurrent: config.maxConcurrent,
+      sandbox: config.sandbox || process.env.MINICLAW_SANDBOX || 'auto',
     });
   });
 
