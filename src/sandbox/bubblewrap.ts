@@ -173,10 +173,62 @@ export class BubblewrapSandbox implements Sandbox {
 
 /**
  * 输出分帧标记。
- * 沙箱内的 shell 每执行完一条命令，就往输出里追加一行 `__MCL_END__:<退出码>`。
- * 宿主侧靠这一行把连续不断的字节流切开。
+ *
+ * 帧格式（见 docs/persistent-framing-fix-plan.md）：
+ *   第 1 行：`__MCL_END__:<退出码>\n`
+ *   第 2 行：`<base64 正文>\n`
+ * base64 字母表（A-Za-z0-9+/=）不含 `_`，因此正文中不可能出现本标记，
+ * 从结构上杜绝了「命令输出恰好含标记导致误分帧」。
  */
-const END_MARK = '__MCL_END__';
+const END_MARK = Buffer.from('__MCL_END__:');
+
+/** 从 buffer 头部解析一帧的返回结果。 */
+export type FrameParseResult =
+  | { ok: false; reason: 'incomplete' | 'protocol-error' }
+  | { ok: true; frame: { output: string; exitCode: number; truncated: boolean }; consumed: number };
+
+/**
+ * 从 buffer 头部解析一帧（纯函数，无副作用，便于单测）。
+ *
+ * - `ok:false, reason:'incomplete'`：数据不完整，需等更多字节；
+ * - `ok:false, reason:'protocol-error'`：帧头格式异常（调用方应判脏）；
+ * - `ok:true`：成功切出一帧，`consumed` 为已消费字节数。
+ */
+export function parsePersistentFrame(buffer: Buffer, maxOutputBytes: number): FrameParseResult {
+  // 1. 找行首锚定的帧头
+  const idx = buffer.indexOf(END_MARK);
+  if (idx === -1) return { ok: false, reason: 'incomplete' };
+  if (idx !== 0 && buffer[idx - 1] !== 0x0a) return { ok: false, reason: 'incomplete' }; // 非行首
+
+  // 2. 帧头完整（找到帧头的 \n）
+  const headerEnd = buffer.indexOf(0x0a, idx);
+  if (headerEnd === -1) return { ok: false, reason: 'incomplete' };
+  const header = buffer.slice(idx, headerEnd).toString('utf8'); // "__MCL_END__:<exit>"
+
+  // 3. 严格解析退出码
+  const m = /^__MCL_END__:(\d+)$/.exec(header);
+  if (!m) return { ok: false, reason: 'protocol-error' };
+  const exitCode = Number(m[1]);
+
+  // 4. 正文完整（帧头之后的下一行 \n）
+  const bodyStart = headerEnd + 1;
+  const bodyEnd = buffer.indexOf(0x0a, bodyStart);
+  if (bodyEnd === -1) return { ok: false, reason: 'incomplete' };
+
+  // 5. base64 解码，字节精确
+  const payload = buffer.slice(bodyStart, bodyEnd);
+  const raw = Buffer.from(payload.toString('utf8'), 'base64');
+
+  // 6. 精确截断（ulimit 只是 tmpfs 兜底，真正的截断在此处做）
+  let output = raw.toString('utf8');
+  let truncated = false;
+  if (raw.length > maxOutputBytes) {
+    output = raw.slice(0, maxOutputBytes).toString('utf8');
+    truncated = true;
+  }
+
+  return { ok: true, frame: { output, exitCode, truncated }, consumed: bodyEnd + 1 };
+}
 
 export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
   readonly name = 'bwrap-persistent';
@@ -185,12 +237,12 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
   private child?: ChildProcessWithoutNullStreams;
 
   /**
-   * 尚未消费的原始输出。
+   * 尚未消费的原始输出（字节级缓冲）。
    *
-   * 管道是流式的：一次 data 事件可能只送来半行，必须先攒在缓冲里，
-   * 等到能定位出一个完整的标记行时再出结果。
+   * 管道是流式的：一次 data 事件可能只送来半行、半个 base64 正文，
+   * 必须先攒在缓冲里，等到能切出一整帧（帧头行 + 正文行）时再出结果。
    */
-  private buffer = '';
+  private buffer = Buffer.alloc(0);
 
   /**
    * 单条命令输出上限（字节）。与 command 模式的 maxBuffer 语义一致：
@@ -212,13 +264,25 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
 
   /**
    * 沙箱内常驻的 shell 脚本。
-   * 循环「读一行 → 执行 → 打印标记」。关键就在于这个 while 循环让 shell 进程
-   * 不退出，于是它所在的命名空间在整个 conversation 期间持续存活。
+   *
+   * 循环「读一行 → 执行 → 输出一帧」。关键点：
+   *   - 命令输出重定向到 tmpfs 临时文件（`>` 不建子 shell，cd/export 仍持久）；
+   *   - 帧头 + base64 正文分两行输出，正文被 base64 包裹后不可能含 `_`，
+   *     因此 `__MCL_END__` 标记不会与正文冲突；
+   *   - `ulimit -f`（1024 字节块）封顶临时文件，防止 tmpfs 洪泛，精确截断在宿主侧。
+   * while 循环让 shell 进程不退出，于是它所在的命名空间在整个 conversation 期间持续存活。
    */
   static readonly SCRIPT =
+    '__mcl_blocks=$(( (${MCL_OUT_LIMIT_BYTES:-10485760} + 1048576 + 1023) / 1024 ))\n' +
+    'ulimit -f "$__mcl_blocks"\n' +
     'while IFS= read -r __mcl_cmd; do\n' +
-    '  eval "$__mcl_cmd" 2>&1\n' +
-    '  printf \'\\n__MCL_END__:%d\\n\' "$?"\n' +
+    '  __mcl_out=$(mktemp /tmp/mcl.XXXXXX)\n' +
+    '  eval "$__mcl_cmd" >"$__mcl_out" 2>&1\n' +
+    '  __mcl_st=$?\n' +
+    '  printf \'__MCL_END__:%d\\n\' "$__mcl_st"\n' +
+    '  base64 -w 0 "$__mcl_out"\n' +
+    '  printf \'\\n\'\n' +
+    '  rm -f "$__mcl_out"\n' +
     'done\n';
 
   /**
@@ -246,7 +310,12 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
 
     this.child = spawn(file, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { PATH: opts.env?.PATH ?? '/usr/local/bin:/usr/bin:/bin', ...opts.env },
+      env: {
+        PATH: opts.env?.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+        ...opts.env,
+        // 注入输出上限，供 SCRIPT 里的 ulimit -f 计算块数使用
+        MCL_OUT_LIMIT_BYTES: String(this.maxOutputBytes),
+      },
     });
 
     this.child.stdout.on('data', this.onData);
@@ -257,38 +326,45 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
   }
 
   /**
-   * 输出解析器：把字节流按 END_MARK 切成「一条命令一份输出」。
+   * 输出解析器：把字节流按帧（帧头行 + base64 正文行）切成「一条命令一份输出」。
    */
   private onData = (chunk: Buffer): void => {
     if (this.dirty) return;                    // 已判死，丢弃迟到输出
 
-    this.buffer += chunk.toString('utf8');
+    this.buffer = Buffer.concat([this.buffer, chunk]);
 
-    // 输出洪泛保护：缓冲超过上限仍等不到完整标记行 = 本条命令输出失控。
-    if (this.buffer.length > this.maxOutputBytes) {
+    // 输出洪泛保护：等待完整帧期间，缓冲超过上限（base64 约 4/3 膨胀 + 余量）即判脏。
+    const cap = Math.ceil(this.maxOutputBytes * 4 / 3) + 4096;
+    if (this.buffer.length > cap) {
       const resolve = this.pending;
       this.pending = undefined;
       this.dirty = true;
-      resolve?.({ output: this.buffer.slice(0, this.maxOutputBytes), exitCode: 1, truncated: true });
+      resolve?.({ output: '', exitCode: 1, truncated: true });
       return;
     }
 
-    const idx = this.buffer.indexOf(END_MARK);
-    if (idx === -1) return;                    // 标记还没到，等下一个 chunk
-
-    const lineEnd = this.buffer.indexOf('\n', idx);
-    if (lineEnd === -1) return;                // 标记行被截断，继续等
-
-    const marker = this.buffer.slice(idx, lineEnd);
-    const exitCode = Number(marker.split(':').pop() ?? 1);
-
-    const output = this.buffer.slice(0, idx).replace(/\n$/, '');
-    this.buffer = this.buffer.slice(lineEnd + 1);
-
-    const resolve = this.pending;
-    this.pending = undefined;
-    resolve?.({ output, exitCode, truncated: false });
+    // 一次 data 事件可能带来多帧（小输出连续执行时），循环消费。
+    for (;;) {
+      const frame = this.tryParseFrame();
+      if (!frame) break;                       // 帧不完整，等下一个 chunk
+      const resolve = this.pending;
+      this.pending = undefined;
+      resolve?.(frame);
+    }
   };
+
+  /**
+   * 从缓冲头部切出一帧。返回 null 表示数据尚不足以构成完整帧。
+   */
+  private tryParseFrame(): { output: string; exitCode: number; truncated: boolean } | null {
+    const r = parsePersistentFrame(this.buffer, this.maxOutputBytes);
+    if (!r.ok) {
+      if (r.reason === 'protocol-error') this.dirty = true;
+      return null;
+    }
+    this.buffer = this.buffer.slice(r.consumed);
+    return r.frame;
+  }
 
   /**
    * 投递一条命令并等待结果。串行模型：同一时刻只允许一条命令在飞。
@@ -325,7 +401,7 @@ export class BubblewrapPersistentSandbox extends BubblewrapSandbox {
     if (!this.child) return;
     this.child.kill('SIGKILL');
     this.child = undefined;
-    this.buffer = '';
+    this.buffer = Buffer.alloc(0);
     this.pending = undefined;
     this.dirty = false;
   }

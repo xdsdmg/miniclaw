@@ -311,7 +311,14 @@ export class ToolExecutor {
     if ([...pattern].some((c) => !ALLOWED.has(c))) {
       throw new Error(`非法 glob 模式：${pattern}`);
     }
-    const full = path.posix.join(this.toRel(ctx, searchPath || '.'), pattern);
+    const baseRel = this.toRel(ctx, searchPath || '.'); // searchPath 已做越界校验
+    const combined = path.posix.join(baseRel, pattern);
+    // pattern 里允许出现 `..`（在 ALLOWED 白名单内），而 join 不会消掉它，因此
+    // 组合后必须再验一次最终路径，挡住 ../../* 之类的逃逸。glob 元字符（*、?、[]、**）
+    // 在 path.resolve 眼里只是普通文件名字符，不会改变目录层级，可安全复用 resolveInside。
+    const combinedNative = combined.split('/').join(path.sep);
+    const abs = this.scope.resolveInside(ctx.workspace, combinedNative); // 越界即抛
+    const full = (path.relative(ctx.workspace, abs) || '.').split(path.sep).join('/');
     // 用 python 的 glob.glob(recursive=True)：支持 **、*、?、[]，且与 shell 种类无关
     // （direct 走 /bin/sh、bwrap 走 /bin/bash，避免依赖 bash 专属的 shopt/globstar）。
     const py = `import glob; [print(p) for p in sorted(glob.glob(${this.q(full)}, recursive=True))]`;
